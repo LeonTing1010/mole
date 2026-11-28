@@ -108,11 +108,7 @@ func runCeiling(_ *cobra.Command, args []string) error {
 	// be the churn in between. The pin is saved either way and takes effect
 	// whenever the ladder carries traffic: a fallback, or `mole leg hy2`.
 	if now, err := clash.Selection(core.ProxySelectorTag); err == nil && now == core.RealityLegTag {
-		tcpRate := target
-		if srv.RealityDownMbps > 0 {
-			tcpRate = srv.RealityDownMbps
-		}
-		fmt.Printf("✔ HY2 ceiling → %d Mbps. Traffic stays on REALITY; the node paces TCP toward this client at %d Mbps.\n", target, tcpRate)
+		fmt.Printf("✔ HY2 ceiling → %d Mbps. Traffic stays on REALITY.\n", target)
 		return nil
 	}
 	if _, err := clash.TestDelay(member, "https://www.gstatic.com/generate_204", 5000); err != nil {

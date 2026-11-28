@@ -70,12 +70,12 @@ func TestOrphanCleanupDoesNotSignalReusedPID(t *testing.T) {
 func TestGovernorHonorsConfiguredCeilingAtOrBelowSeed(t *testing.T) {
 	for _, peak := range []int{1, 40, 100, 200} {
 		s := &Supervisor{schedule: BandwidthSchedule{PeakDown: peak}}
-		g := NewRateGovernor(100, 3, s.governorCeiling(100))
+		g := NewRateGovernor(100, 3, s.schedule.RealityRateCeiling(100))
 		g.Observe(0.01)
 		if g.Rate() > peak {
 			t.Errorf("initial declaration %d exceeds ceiling %d", g.Rate(), peak)
 		}
-		if got := s.governorCeiling(100); got != peak {
+		if got := s.schedule.RealityRateCeiling(100); got != peak {
 			t.Errorf("peak=%d ceiling=%d", peak, got)
 		}
 	}

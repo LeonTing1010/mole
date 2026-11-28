@@ -152,14 +152,7 @@ func printSupervisorState() {
 	// name the disagreement instead of hiding it: past the settling window a
 	// standing mismatch means the scheduler has lost the selector.
 	if st.BandwidthProfile != "" {
-		realityRate := st.RealityRateMbps
-		if realityRate <= 0 {
-			realityRate = st.BandwidthDownMbps
-		}
-		tcpProfile := fmt.Sprintf("TCP Brutal ↓%d Mbps", realityRate)
-		if st.RealityPacingState == "unconfirmed" {
-			tcpProfile = "TCP pacing unconfirmed"
-		}
+		tcpProfile := realityPacingStatus(st)
 		live, onStandby := 0, false
 		if now, err := core.NewClashClient("127.0.0.1:9090").Selection(core.ProxySelectorTag); err == nil {
 			live = core.BandwidthRungMbps(now)
@@ -364,22 +357,32 @@ func printCompact(st *utils.State) {
 	printLidShort(st)
 }
 
+func realityPacingStatus(st *utils.State) string {
+	if st.RealityRateMbps <= 0 {
+		return "TCP pacing unconfirmed"
+	}
+	value := fmt.Sprintf("TCP Brutal ↓%d Mbps", st.RealityRateMbps)
+	if !st.RealityRateConfirmedAt.IsZero() {
+		value += " · confirmed " + st.RealityRateConfirmedAt.Local().Format("15:04:05")
+	}
+	if st.RealityPacingState == "unconfirmed" {
+		value += " · pending confirmation"
+	}
+	return value
+}
+
 // routeLine names the leg actually carrying traffic and its pacing rate, in
 // terms of what it means rather than the scheduler's internal profile name.
 func routeLine(st *utils.State) string {
-	rate := st.RealityRateMbps
-	if rate <= 0 {
-		rate = st.BandwidthDownMbps
-	}
 	onStandby := false
 	if now, err := core.NewClashClient("127.0.0.1:9090").Selection(core.ProxySelectorTag); err == nil {
 		onStandby = now == core.RealityLegTag
 	}
 	switch {
 	case onStandby && utils.ReadLeg() == utils.LegReality:
-		return fmt.Sprintf("REALITY (TCP/443), pinned · pacing %d Mbps", rate)
+		return fmt.Sprintf("REALITY (TCP/443), pinned · %s", realityPacingStatus(st))
 	case onStandby:
-		return fmt.Sprintf("REALITY (TCP/443), primary · pacing %d Mbps", rate)
+		return fmt.Sprintf("REALITY (TCP/443), primary · %s", realityPacingStatus(st))
 	case utils.ReadLeg() == utils.LegHy2:
 		return fmt.Sprintf("hy2 (UDP/443), pinned · Brutal %d Mbps", st.BandwidthDownMbps)
 	default:

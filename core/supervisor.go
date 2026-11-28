@@ -42,7 +42,8 @@ type Supervisor struct {
 	schedule BandwidthSchedule
 	// realityRateMbps overrides the shared ladder rate for node-side TCP Brutal.
 	// Zero preserves the shared rate used by older server entries.
-	realityRateMbps int
+	realityRateMbps  int
+	realityRateStart int
 	// brutalGain forwards the per-server cwnd_gain to the keeper; zero = skip.
 	brutalGain int
 	// realityRateAuto hands the declared REALITY rate to the client-side
@@ -189,11 +190,11 @@ type SupervisorOpts struct {
 	// (a peak profile must be configured); the config must also carry the
 	// peak/off-peak selector that config.Build emits for the same server. Leave
 	// it zero to keep a plain fixed-bandwidth server.
-	Schedule        BandwidthSchedule
-	RealityRateMbps int
-	// BrutalGain forwards the per-server cwnd_gain pin to the keeper on every
-	// rate push. Zero skips the gain parameter and lets the keeper use its
-	// built-in default. See cmd/server.go:Server.BrutalGain for full doc.
+	Schedule         BandwidthSchedule
+	RealityRateMbps  int
+	RealityRateStart int
+	// BrutalGain supplies the per-server cwnd_gain on startup. Later rate
+	// reconciliation leaves gain owned by the keeper and explicit gain tuning.
 	BrutalGain int
 	// RealityRateAuto hands the REALITY leg's declared Brutal rate to the
 	// client-side RateGovernor instead of treating RealityRateMbps as a fixed
@@ -271,6 +272,7 @@ func NewSupervisor(configPath, serverName string, opts SupervisorOpts) *Supervis
 		probeTimeMs:       opts.ProbeTimeMs,
 		schedule:          opts.Schedule,
 		realityRateMbps:   opts.RealityRateMbps,
+		realityRateStart:  opts.RealityRateStart,
 		brutalGain:        opts.BrutalGain,
 		realityRateAuto:   opts.RealityRateAuto,
 		hasReality:        opts.HasRealityLeg,
@@ -1552,7 +1554,11 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 	var gov *RateGovernor
 	if s.hasReality && s.realityRateAuto && s.realityRateMbps > 0 {
 		seed := s.realityRateMbps
-		gov = NewRateGovernor(seed, 3, s.governorCeiling(seed))
+		start := s.realityRateStart
+		if start <= 0 {
+			start = seed
+		}
+		gov = NewRateGovernor(start, 3, s.schedule.RealityRateCeiling(seed))
 	}
 	apply := func() {
 		generation := s.probeGeneration.Load()
@@ -1717,15 +1723,11 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 
 	t := time.NewTicker(time.Minute)
 	defer t.Stop()
-	// The governor samples every tenth tick: a 32 MB probe at that cadence costs
-	// up to 4.5 GiB/day before recovery trials. A trial adds one same-size
-	// sample after three eligible holds. Check the Wi-Fi signature at each
-	// scheduled sample before comparing it with the previous declaration.
+	// Poll for a radio change only in opt-in mode. Stable links do not
+	// generate background bulk traffic.
+	var trigger realityTuneTrigger
 	ticks := 0
-	// Seeded before the loop so the first sample is not mistaken for a link
-	// change. Compared from here on to catch the discrete jumps the bands handle
-	// badly — a 2.4GHz roam to 5GHz, or Wi-Fi swapped for a cable.
-	phySig := wifiLinkSignature(s.readWiFiPHY())
+	network := ""
 	for {
 		select {
 		case <-ctx.Done():
@@ -1759,16 +1761,13 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 			retune()
 			apply()
 			ticks++
-			if gov == nil || ticks%10 != 0 {
+			if gov == nil {
 				continue
 			}
-			if sig := wifiLinkSignature(s.readWiFiPHY()); sig != phySig {
-				phySig = sig
-				gov.Reset()
-				log.Printf("rate governor: local link changed (%s) — reset samples at ↓%d Mbps", describeLink(sig), gov.Rate())
+			if ticks == 1 || ticks%10 == 0 {
+				network = RealityNetworkKey(ctx)
 			}
-			if !s.healthUsable() {
-				gov.Reset()
+			if !trigger.shouldSample(network, applied == RealityLegTag && s.healthUsable()) {
 				continue
 			}
 			bytesPerStream := governorStreamBytes(gov.Rate())
@@ -1791,18 +1790,25 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 				}
 				return pushedRate == rate
 			}
+			before := gov.Rate()
 			gov.sampleCycle(measure, declare)
 			apply()
+			if gov.Rate() != before && pushedRate == gov.Rate() && unconfirmed == 0 && network != "" &&
+				network == RealityNetworkKey(ctx) {
+				if err := utils.WriteTunedRealityRate(server, network, s.realityRateMbps, gov.Rate()); err != nil {
+					log.Printf("rate governor: save confirmed rate: %v", err)
+				}
+			}
 		}
 	}
 }
 
-// governorCeiling bounds how far the rate governor may climb. The peak profile
+// RealityRateCeiling bounds how far the rate governor may climb. The peak profile
 // is the operator's statement about what the path can carry at its best, so it
 // wins when configured; otherwise the seed gets four rungs of headroom.
-func (s *Supervisor) governorCeiling(seed int) int {
-	if s.schedule.PeakDown > 0 {
-		return s.schedule.PeakDown
+func (s BandwidthSchedule) RealityRateCeiling(seed int) int {
+	if s.PeakDown > 0 {
+		return s.PeakDown
 	}
 	return seed * 4
 }
@@ -1828,8 +1834,11 @@ func (s *Supervisor) healthUsable() bool {
 //
 // Returns (newPushedRate, newPushedAt, newUnconfirmed, pacingChanged).
 func (s *Supervisor) schedulerPushBrutal(tcpRate, pushedRate int, pushedAt time.Time, unconfirmed int) (int, time.Time, int, bool) {
-	pacingChanged := true
-	res, err := PushBrutalRateViaWithGain(BrutalKeeperPort, tcpRate, s.brutalGain, s.probeTimeMs)
+	gain := 0
+	if pushedRate == 0 {
+		gain = s.brutalGain
+	}
+	res, err := PushBrutalRateViaWithGain(BrutalRatePort, tcpRate, gain, s.probeTimeMs)
 	if err == nil && res.Rate != tcpRate {
 		err = fmt.Errorf("keeper acknowledged %d Mbps, requested %d", res.Rate, tcpRate)
 	}
@@ -1851,6 +1860,7 @@ func (s *Supervisor) schedulerPushBrutal(tcpRate, pushedRate int, pushedAt time.
 		pushedRate, pushedAt, unconfirmed = tcpRate, time.Now(), 0
 		s.stateMu.Lock()
 		s.state.RealityRateMbps = tcpRate
+		s.state.RealityRateConfirmedAt = pushedAt
 		s.stateMu.Unlock()
 		s.brutalUnpaced.Store(false)
 	}
@@ -1869,7 +1879,7 @@ func (s *Supervisor) schedulerPushBrutal(tcpRate, pushedRate int, pushedAt time.
 		}
 	}
 	s.stateMu.Unlock()
-	return pushedRate, pushedAt, unconfirmed, pacingChanged
+	return pushedRate, pushedAt, unconfirmed, true
 }
 
 // schedulerPickLeg reads the leg pin (mole leg) and applies it as the

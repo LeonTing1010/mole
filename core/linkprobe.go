@@ -205,7 +205,7 @@ func icmpChecksum(b []byte) uint16 {
 // sampled here rather than on a timer because system_profiler costs a second
 // of CPU, which is nothing once an episode and everything every five seconds.
 func (s *Supervisor) logWiFiPHY() {
-	phy := s.readWiFiPHY()
+	phy := readWiFiPHY()
 	if phy == "" {
 		return
 	}
@@ -218,7 +218,7 @@ func (s *Supervisor) logWiFiPHY() {
 // readWiFiPHY returns the radio's own short report, or "" when it cannot be
 // read (no Wi-Fi interface, or system_profiler failed). Callers that only need
 // to notice a change should compare wifiLinkSignature of the result.
-func (s *Supervisor) readWiFiPHY() string {
+func readWiFiPHY() string {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, "/usr/sbin/system_profiler", "SPAirPortDataType").Output()
@@ -254,10 +254,27 @@ func wifiLinkSignature(phy string) string {
 	return ""
 }
 
-// describeLink turns a wifiLinkSignature into something readable in a log line.
-func describeLink(sig string) string {
-	if sig == "" {
-		return "wired or no Wi-Fi interface"
+// RealityNetworkKey identifies a local link for a saved tuning result. LANs
+// frequently reuse the same IP range, so an unknown gateway MAC disables reuse.
+func RealityNetworkKey(parent context.Context) string {
+	gateway, ifname, err := utils.DefaultGateway()
+	if err != nil || ifname == "" {
+		return ""
 	}
-	return strings.TrimPrefix(sig, "Channel: ")
+	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "/usr/sbin/arp", "-n", "-i", ifname, gateway).Output()
+	if err != nil {
+		return ""
+	}
+	_, address, ok := strings.Cut(string(out), " at ")
+	fields := strings.Fields(address)
+	if !ok || len(fields) == 0 {
+		return ""
+	}
+	mac, err := net.ParseMAC(fields[0])
+	if err != nil {
+		return ""
+	}
+	return ifname + "/" + mac.String() + "/" + wifiLinkSignature(readWiFiPHY())
 }

@@ -352,6 +352,16 @@ func runDaemon() error {
 	}
 	probeAddr := fmt.Sprintf("%s:%d", probeHost, srv.Port)
 
+	realityStart := srv.RealityDownMbps
+	if srv.RealityRateAuto && realityStart > 0 && srv.StandbyURI() != "" {
+		ceiling := srv.Schedule().RealityRateCeiling(realityStart)
+		network := core.RealityNetworkKey(context.Background())
+		if saved := utils.ReadTunedRealityRate(srv.Name, network, realityStart); saved > 0 && saved <= ceiling {
+			realityStart = saved
+		}
+		realityStart = min(realityStart, ceiling)
+	}
+
 	sup := core.NewSupervisor(cfgPath, srv.Name, core.SupervisorOpts{
 		// Direct UDP probe to the VPS hy2 endpoint — avoids the DNS-loop bug
 		// where DoT-to-1.1.1.1 hiccups got misread as VPS death and reported a
@@ -364,10 +374,11 @@ func runDaemon() error {
 		// Time-of-day Brutal ceiling. Inert unless the server sets a peak profile;
 		// when set, the config (built from the same server URI) carries the
 		// peak/off-peak selector and the supervisor flips it by the clock.
-		Schedule:        srv.Schedule(),
-		RealityRateMbps: srv.RealityDownMbps,
-		RealityRateAuto: srv.RealityRateAuto,
-		BrutalGain:      srv.BrutalGain,
+		Schedule:         srv.Schedule(),
+		RealityRateMbps:  srv.RealityDownMbps,
+		RealityRateStart: realityStart,
+		RealityRateAuto:  srv.RealityRateAuto,
+		BrutalGain:       srv.BrutalGain,
 		// Arms the automatic failover to the REALITY leg. Derived from the same
 		// StandbyURI the parent built the config from, so the flag and the
 		// selector member it names can never disagree — selecting a member
@@ -419,7 +430,7 @@ func runDaemon() error {
 	// the engine's mux pool is long-lived: a session dialled before the first
 	// successful push keeps the kernel default (bbr) until it is torn down, so
 	// the whole tunnel stays unpaced even though every later push succeeds.
-	preflightPacing(ctx, srv)
+	preflightPacing(ctx, srv, realityStart)
 
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
@@ -463,13 +474,11 @@ func runDaemon() error {
 				log.Printf("auto-tune: write servers.json failed: %v", err)
 				return
 			}
-			// Apply live — supervisor will re-push within 10 min anyway, but
-			// applying now is what makes the new gain effective immediately.
-			resp, _ := http.Get(fmt.Sprintf("%s/gain?g=%d", kurl, bestGain))
-			if resp != nil {
-				resp.Body.Close()
+			if err := pushKeeperGain(kurl, bestGain); err != nil {
+				log.Printf("auto-tune: Brutal gain=%d saved; live application unconfirmed: %v", bestGain, err)
+				return
 			}
-			log.Printf("auto-tune: Brutal gain=%d (%.1f Mbps) written to servers.json and keeper", bestGain, bestMbps)
+			log.Printf("auto-tune: Brutal gain=%d (%.1f Mbps) saved and acknowledged by keeper", bestGain, bestMbps)
 		}()
 	}
 
@@ -523,8 +532,8 @@ func refreshStaleCachesAfterTunnel(ctx context.Context) {
 // immediately, so some mux session could be dialled before the rule exists.
 // A rate push over a non-mux socket installs the rule for this client's /32
 // without ever entering the pool.
-func preflightPacing(ctx context.Context, srv *Server) {
-	uri, rate, gain := srv.StandbyURI(), srv.RealityDownMbps, srv.BrutalGain
+func preflightPacing(ctx context.Context, srv *Server, rate int) {
+	uri, gain := srv.StandbyURI(), srv.BrutalGain
 	if uri == "" {
 		return
 	}
@@ -626,33 +635,11 @@ func preflightPacing(ctx context.Context, srv *Server) {
 			log.Printf("brutal preflight: %s; waiting up to 65s for the optional module", detail)
 			warned = true
 		}
+		if err == nil && res.Rate != rate {
+			err = fmt.Errorf("keeper acknowledged %d Mbps, requested %d", res.Rate, rate)
+		}
 		if err == nil && res.Applied > 0 {
-			// The first add lands the rule and its route, but keeper's loop
-			// (apply() → sleep 3s) may not have re-routed an existing peer
-			// yet. Poll the keeper every 200ms with a re-push: as soon as it
-			// reports Applied>0 the rule is re-locked in, no need to wait the
-			// full 3s. Worst case falls back to a hard 3s — same ceiling as
-			// before, but a healthy keeper can confirm in 500–800ms.
-			settle := time.Now().Add(3 * time.Second)
-			confirmed := false
-			for time.Now().Before(settle) {
-				select {
-				case <-ctx.Done():
-					return
-				case <-time.After(200 * time.Millisecond):
-				}
-				r2, err2 := core.PushBrutalRateViaWithGain(port, rate, gain, 5000)
-				if err2 == nil && r2.Applied > 0 {
-					res.Peers = r2.Peers
-					res.Applied = r2.Applied
-					confirmed = true
-					break
-				}
-			}
-			// If the keeper never confirmed a second apply, we still continue —
-			// the first push did land; this is just "please confirm".
-			_ = confirmed
-			log.Printf("brutal: rule installed before the engine dials (↓%d Mbps, %d peer(s))", rate, res.Peers)
+			log.Printf("brutal preflight: keeper acknowledged ↓%d Mbps for %d peer(s)", rate, res.Applied)
 			return
 		}
 		if time.Now().After(deadline) {

@@ -17,7 +17,6 @@ DEFAULT_GAIN = max(5, min(80, int(os.environ.get("MOLE_DEFAULT_GAIN", "20"))))  
                     # The /gain HTTP endpoint lets operators tune this per-IP without re-deploying;
                     # gain=15 may still be optimal on lossy IPs where too many in-flight packets
                     # cause loss/retransmit collapse.
-PROC_HANDLE = open(PROC_RULES, "w") if os.path.exists(PROC_RULES) else None
 
 def read_rate():
     try:
@@ -78,7 +77,7 @@ def peers():
     return ips
 
 applied = {}  # ip -> rate last applied
-lock = threading.Lock()
+lock = threading.RLock()
 
 def module_ok():
     try:
@@ -89,84 +88,70 @@ def module_ok():
         return False, "cannot read /proc/modules: %s" % e
     return False, "kernel module 'brutal' is not loaded"
 
-def apply(force=False):
-    """Install the pacing rule for every current peer via /proc/net/tcp_brutal/rules.
-
-    Writes directly instead of shelling out to brutcalctl so we can set
-    cwnd_gain alongside rate — brutcalctl's 'add' syntax takes only Mbps
-    while the /proc writer accepts 'rate=<bytes/s> gain=<tenths>'. This also
-    eliminates a subprocess fork per peer per sweep.
-
-    A rule alone paces nothing: the module engages only when a route marks
-    the destination for the brutal congestion control, which brutcalctl used
-    to install alongside the rule and the direct /proc write does not. So
-    each sweep also reconciles the proto-233 route — without it the rule
-    lists but carries zero bytes (brutalctl list shows ROUTE=no, SENT=0.0).
-    """
-    rate = read_rate()
-    gain = read_gain()
-    ok, detail = module_ok()
-    ips = peers()
-    if not ok:
-        return 0, len(ips), detail
-    rate_bytes = int(rate) * 125000  # 1 Mbps = 125,000 bytes/s
-    n = 0
+def apply():
+    """Reconcile both the pacing rule and route for each current peer."""
     with lock:
-        for ip in ips:
-            # Rate equality is not kernel-state evidence: a route/module
-            # reset can remove pacing for new sessions while old sockets
-            # remain brutal. Reconcile the idempotent rule every sweep.
+        rate = read_rate()
+        gain = read_gain()
+        ok, detail = module_ok()
+        ips = peers()
+        applied.clear()
+        if not ok:
+            return 0, len(ips), detail
+        routes = ensure_routes(ips)
+        for ip in routes:
+            prefix = str(ipaddress.ip_network(ip))
             try:
-                prefix = str(ipaddress.ip_network(ip))
-                rule = "add %s rate=%d gain=%d\n" % (prefix, rate_bytes, gain)
                 with open(PROC_RULES, "w") as f:
-                    f.write(rule)
+                    f.write("add %s rate=%d gain=%d\n" % (prefix, rate * 125000, gain))
                 applied[ip] = rate
-                n += 1
             except OSError as e:
-                applied.pop(ip, None)
                 detail = "/proc write failed: %s" % str(e)[:200]
-        ensure_routes(ips)
-    if n == 0 and not detail:
-        detail = "no peer established on TCP/%d" % LEG_PORT
-    return n, len(ips), detail
+        if ips - routes and not detail:
+            detail = "Brutal route not installed"
+        if not ips:
+            detail = "no peer established on TCP/%d" % LEG_PORT
+        return len(applied), len(ips), detail
+
 
 def ensure_routes(ips):
-    """Reconcile the proto-233 routes that mark each peer for the brutal CC.
+    """Return only peers with a confirmed route marking Brutal as their CC."""
+    confirmed = set()
+    for version in (4, 6):
+        prefixes = {str(ipaddress.ip_network(ip)): ip for ip in ips
+                    if ipaddress.ip_address(ip).version == version}
+        if not prefixes:
+            continue
+        ip_cmd = ["ip"] if version == 4 else ["ip", "-6"]
+        try:
+            existing = subprocess.run(ip_cmd + ["route", "show", "proto", "233"],
+                                      capture_output=True, text=True, check=True)
+            for line in existing.stdout.splitlines():
+                cols = line.split()
+                if not cols:
+                    continue
+                prefix = str(ipaddress.ip_network(cols[0]))
+                if prefix in prefixes and "congctl lock brutal" in line:
+                    confirmed.add(prefixes[prefix])
+            missing = {prefix: ip for prefix, ip in prefixes.items() if ip not in confirmed}
+            if not missing:
+                continue
+            default = subprocess.run(ip_cmd + ["route", "show", "default"],
+                                     capture_output=True, text=True, check=True).stdout.splitlines()
+            cols = default[0].split()
+            dev = cols[cols.index("dev") + 1]
+            via = cols[cols.index("via") + 1] if "via" in cols else None
+            for prefix, ip in missing.items():
+                hop = ["via", via] if via else []
+                result = subprocess.run(ip_cmd + ["route", "replace", prefix] + hop +
+                                        ["dev", dev, "congctl", "lock", "brutal", "proto", "233"],
+                                        capture_output=True)
+                if result.returncode == 0:
+                    confirmed.add(ip)
+        except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+            continue
+    return confirmed
 
-    Never raises: routing failure must not take the rate endpoint down with
-    it, and the next sweep retries. The default gateway is re-read every
-    sweep because the node can in principle be re-addressed.
-    """
-    if not ips:
-        return
-    try:
-        have = set()
-        out = subprocess.run(["ip", "route", "show", "proto", "233"],
-                             capture_output=True, text=True).stdout
-        for line in out.splitlines():
-            cols = line.split()
-            if cols:
-                have.add(cols[0])
-        dflt = subprocess.run(["ip", "route", "show", "default"],
-                              capture_output=True, text=True).stdout.split()
-        gw = dflt[dflt.index("via") + 1]
-        dev = dflt[dflt.index("dev") + 1]
-    except Exception:
-        return
-    for ip in ips:
-        try:
-            prefix = str(ipaddress.ip_network(ip))
-        except ValueError:
-            continue
-        if prefix in have:
-            continue
-        try:
-            subprocess.run(["ip", "route", "replace", prefix, "via", gw, "dev", dev,
-                            "congctl", "lock", "brutal", "proto", "233"],
-                           capture_output=True)
-        except Exception:
-            pass
 
 def loop():
     while True:
@@ -184,47 +169,28 @@ class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)
         q = urllib.parse.parse_qs(u.query)
-        if u.path == "/rate":
-            # Only write the rate when the caller actually passed mbps=.
-            # Previously the default ["0"] fed max(1, ...) → 1, so every
-            # status poll (GET /rate with no query) clobbered the declared
-            # rate back to 1 Mbps.
-            mbps_vals = q.get("mbps")
-            if mbps_vals:
+        if u.path in ("/rate", "/gain"):
+            rate_arg = q.get("mbps", [None])[0] if u.path == "/rate" else None
+            gain_arg = q.get("gain" if u.path == "/rate" else "g", [None])[0]
+            with lock:
                 try:
-                    n = max(1, min(10000, int(mbps_vals[0])))
-                    write_rate(n)
+                    rate = max(1, min(10000, int(rate_arg))) if rate_arg is not None else None
+                    gain = max(5, min(80, int(gain_arg))) if gain_arg is not None else None
                 except ValueError:
-                    pass
-            # Allow callers to set gain together with rate so a single request
-            # configures both knobs — saves one round-trip and one apply().
-            gain_vals = q.get("gain")
-            if gain_vals:
-                try:
-                    g = max(5, min(80, int(gain_vals[0])))
-                    write_gain(g)
-                except ValueError:
-                    pass
-            # Applied synchronously, not in a thread: the caller is asking
-            # whether the rate is in effect, and an answer sent before the
-            # work is done cannot say.
-            got, npeers, detail = apply(True)
-            body = "rate=%d\ngain=%d\napplied=%d\npeers=%d\n" % (read_rate(), read_gain(), got, npeers)
-            if detail:
-                body += "detail=%s\n" % detail
-            self.reply(body, 200 if got else 503)
-        elif u.path == "/gain":
-            # Dynamic gain adjustment — cwnd_gain in tenths (5=0.5x…80=8.0x).
-            # Default 15 (1.5x) is Brutal README sweet spot vs kernel default 20.
-            try:
-                g = max(5, min(80, int(q.get("g", [str(read_gain())])[0])))
-            except ValueError:
-                g = read_gain()
-            write_gain(g)
-            got, npeers, detail = apply(True)
-            body = "gain=%d\napplied=%d\npeers=%d\n" % (read_gain(), got, npeers)
-            if detail:
-                body += "detail=%s\n" % detail
+                    self.reply("invalid rate or gain\n", 400)
+                    return
+                if rate is not None:
+                    write_rate(rate)
+                if gain is not None:
+                    write_gain(gain)
+                if rate is not None or gain is not None:
+                    got, npeers, detail = apply()
+                else:
+                    ips = peers()
+                    got, npeers, detail = len(ips & applied.keys()), len(ips), ""
+                body = "rate=%d\ngain=%d\napplied=%d\npeers=%d\n" % (read_rate(), read_gain(), got, npeers)
+                if detail:
+                    body += "detail=%s\n" % detail
             self.reply(body, 200 if got else 503)
         elif u.path == "/bulk":
             try:
@@ -261,7 +227,8 @@ class H(http.server.BaseHTTPRequestHandler):
                 rules = subprocess.run(["brutalctl", "list"], capture_output=True, text=True).stdout
             except FileNotFoundError:
                 detail = detail or "brutalctl is not installed"
-            body = "rate=%d\napplied=%d\npeers=%d\n" % (read_rate(), len(applied), len(ips))
+            with lock:
+                body = "rate=%d\napplied=%d\npeers=%d\n" % (read_rate(), len(ips & applied.keys()), len(ips))
             if detail:
                 body += "detail=%s\n" % detail
             self.reply(body + rules, 200 if ok else 503)

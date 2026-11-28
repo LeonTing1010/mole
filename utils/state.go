@@ -111,11 +111,12 @@ type State struct {
 
 	// Time-of-day bandwidth scheduler: which Brutal ceiling is currently selected.
 	// Empty when the active server has no peak profile configured.
-	BandwidthProfile   string `json:"bandwidth_profile,omitempty"`
-	BandwidthDownMbps  int    `json:"bandwidth_down_mbps,omitempty"`
-	RealityRateMbps    int    `json:"reality_rate_mbps,omitempty"`
-	RealityPacingState string `json:"reality_pacing_state,omitempty"`
-	RealityPacingError string `json:"reality_pacing_error,omitempty"`
+	BandwidthProfile       string    `json:"bandwidth_profile,omitempty"`
+	BandwidthDownMbps      int       `json:"bandwidth_down_mbps,omitempty"`
+	RealityRateConfirmedAt time.Time `json:"reality_rate_confirmed_at,omitempty"`
+	RealityRateMbps        int       `json:"reality_rate_mbps,omitempty"`
+	RealityPacingState     string    `json:"reality_pacing_state,omitempty"`
+	RealityPacingError     string    `json:"reality_pacing_error,omitempty"`
 
 	// RealityServerDown is set when the REALITY re-test got "connection
 	// refused" from the node itself — the server is not listening, which no

@@ -93,6 +93,37 @@ func WriteTunedCeiling(server string, seed, down int) error {
 	return writeCeilingFile(filepath.Join(MoleDir(), "tuned-ceiling.json"), data)
 }
 
+type tunedRealityRate struct {
+	Node    string
+	Network string
+	Seed    int
+	Down    int
+}
+
+func ReadTunedRealityRate(node, network string, seed int) int {
+	if network == "" {
+		return 0
+	}
+	data, err := os.ReadFile(filepath.Join(MoleDir(), "tuned-reality-rate.json"))
+	var result tunedRealityRate
+	if err != nil || json.Unmarshal(data, &result) != nil ||
+		result.Node != node || result.Network != network || result.Seed != seed {
+		return 0
+	}
+	return result.Down
+}
+
+func WriteTunedRealityRate(node, network string, seed, down int) error {
+	if network == "" {
+		return nil
+	}
+	data, err := json.Marshal(tunedRealityRate{node, network, seed, down})
+	if err != nil {
+		return err
+	}
+	return writeCeilingFile(filepath.Join(MoleDir(), "tuned-reality-rate.json"), data)
+}
+
 func writeCeilingFile(path string, data []byte) error {
 	file, err := os.CreateTemp(MoleDir(), ".ceiling-*")
 	if err != nil {

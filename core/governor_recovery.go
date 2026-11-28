@@ -63,9 +63,8 @@ func loadedKeeperLatency(ctx context.Context, client *http.Client, url string) t
 }
 
 const (
-	recoveryHoldSamples = 3 // 30 minutes at the normal cadence
-	recoveryStep        = 1.35
-	recoveryMinGain     = 1.10
+	recoveryStep    = 1.35
+	recoveryMinGain = 1.10
 )
 
 // sampleCycle re-declares the baseline before measuring, so an out-of-band
@@ -74,13 +73,11 @@ const (
 func (g *RateGovernor) sampleCycle(measure func() (governorSample, error), setRate func(int) bool) {
 	before := g.Rate()
 	if !setRate(before) {
-		g.Reset()
 		log.Printf("rate governor: hold ↓%d Mbps; baseline rate unconfirmed", before)
 		return
 	}
 	base, err := measure()
 	if err != nil {
-		g.Reset()
 		log.Printf("rate governor: hold ↓%d Mbps; baseline probe failed: %v", before, err)
 		return
 	}
@@ -88,14 +85,8 @@ func (g *RateGovernor) sampleCycle(measure func() (governorSample, error), setRa
 	log.Printf("rate governor: sample ↓%d Mbps delivered %.1f Mbps, loaded %v, next ↓%d (%s)", before, base.mbps, base.loaded, next, why)
 	candidate := g.clamp(int(float64(before)*recoveryStep) + 1)
 	if changed || candidate <= before || base.mbps < float64(before)*govLowRatio || base.loaded <= 0 {
-		g.ready = 0
 		return
 	}
-	g.ready++
-	if g.ready < recoveryHoldSamples {
-		return
-	}
-	g.ready = 0
 	if setRate(candidate) {
 		trial, err := measure()
 		// Require meaningful throughput gain; allow modest RTT jitter at low

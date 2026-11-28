@@ -47,12 +47,7 @@ func TestGovernorRecoveryTrial(t *testing.T) {
 				}
 				return tc.trial, nil
 			}
-			for i := 0; i < 3; i++ {
-				g.sampleCycle(measure, set)
-				if i < 2 && trials != 0 {
-					t.Fatal("trial before persistent neutral samples")
-				}
-			}
+			g.sampleCycle(measure, set)
 			if (declared > 73) != tc.wantKeep || g.Rate() != declared || trials == 0 {
 				t.Fatalf("declared=%d desired=%d trials=%d", declared, g.Rate(), trials)
 			}
@@ -122,7 +117,7 @@ func TestGovernorConfirmsBaselineBeforeMeasuring(t *testing.T) {
 		if nodeRate != 106 {
 			t.Errorf("measured at %d Mbps, want baseline 106 Mbps", nodeRate)
 		}
-		return governorSample{101, 100 * time.Millisecond}, nil
+		return governorSample{101, 0}, nil
 	}, func(rate int) bool {
 		nodeRate = rate
 		return true
@@ -150,18 +145,16 @@ func TestGovernorSaturationUsesRecoveryTrial(t *testing.T) {
 	g := NewRateGovernor(106, 3, 600)
 	nodeRate := 106
 	tried := false
-	for range 3 {
-		g.sampleCycle(func() (governorSample, error) {
-			if nodeRate == 106 {
-				return governorSample{101, 100 * time.Millisecond}, nil
-			}
-			tried = true
-			return governorSample{129, 200 * time.Millisecond}, nil
-		}, func(rate int) bool {
-			nodeRate = rate
-			return true
-		})
-	}
+	g.sampleCycle(func() (governorSample, error) {
+		if nodeRate == 106 {
+			return governorSample{101, 100 * time.Millisecond}, nil
+		}
+		tried = true
+		return governorSample{129, 200 * time.Millisecond}, nil
+	}, func(rate int) bool {
+		nodeRate = rate
+		return true
+	})
 	if !tried || g.Rate() != 106 || nodeRate != 106 {
 		t.Fatalf("trial=%v, target=%d, node=%d", tried, g.Rate(), nodeRate)
 	}

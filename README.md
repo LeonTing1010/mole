@@ -203,19 +203,20 @@ client-side governor instead:
 { "name": "icn-...", "reality_down_mbps": 35, "reality_rate_auto": true }
 ```
 
-`reality_down_mbps` seeds the loop, and the peak profile is its ceiling.
-Every ten minutes, the client re-applies the current rate and waits for the
-keeper to confirm it before measuring eight concurrent downloads. This makes
-the governor the rate owner while automatic mode is enabled. A direct change
-to the keeper can be overwritten at the next sample.
+`reality_down_mbps` is the initial rate. Automatic mode can reuse the last
+confirmed tuning result for the same node, local network and initial setting,
+bounded by the configured peak. A stable connection sends only the normal
+health checks and periodic rule refreshes.
 
-A channel or band change clears the sample streaks and keeps the current rate
-as the starting point. A severe throughput shortfall (below 50%) can lower the
-rate immediately. A smaller shortfall (below 80%) must occur on two consecutive
-samples. After three consecutive qualifying samples, the client tries one
-higher rate within the ceiling. It keeps the trial rate if measured throughput
-improves by at least 10% and the loaded keeper request stays within the latency
-allowance. A failed trial restores the baseline in the same cycle.
+When REALITY first becomes usable, changes local networks, or recovers from an
+unusable state, Mole confirms its current rate and measures one download burst.
+A severe shortfall can lower the rate. Otherwise, a healthy baseline may earn
+one higher-rate trial. The trial needs at least 10% more throughput and a loaded
+keeper reply within the latency allowance. If the trial fails, Mole restores
+the starting rate immediately.
+
+For a known connection, set `reality_down_mbps` to the measured rate and leave
+`reality_rate_auto` off. Direct keeper edits can be overwritten by the daemon.
 
 Off by default — leaving `reality_rate_auto` unset keeps `reality_down_mbps` a
 fixed pin.

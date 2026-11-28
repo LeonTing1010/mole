@@ -174,8 +174,9 @@ def fake_open(path,mode='r'):
     return orig_open(path,mode)
 g['open']=fake_open;g['os'].path.exists=lambda p: True if p==g['PROC_RULES'] else orig_exists(p)
 orig_exists=g['os'].path.exists
+g['ensure_routes']=lambda ips:ips
 g['subprocess'].run=run;g['module_ok']=lambda:(True,'');g['read_rate']=lambda:500;g['read_gain']=lambda:15
-n,peers,detail=g['apply'](True)
+n,peers,detail=g['apply']()
 assert n==peers==3,(n,peers,detail,calls)
 # Expect 3 /proc writes with rate=bytes+gain=15
 import re

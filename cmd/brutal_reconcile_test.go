@@ -18,6 +18,7 @@ ns['read_rate']=lambda:600
 ns['read_gain']=lambda:15
 ns['module_ok']=lambda:(True,'')
 ns['peers']=lambda:{'192.0.2.1'}
+ns['ensure_routes']=lambda ips:ips
 kernel={'present':False,'fail':False,'writes':[]}
 class FakeProc:
     def __init__(self,k):self.k=k
