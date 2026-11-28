@@ -1,6 +1,9 @@
 package core
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestRateGovernorCollapsesWhenDeclarationIsFarAbovePath(t *testing.T) {
 	// The case that motivated the governor: 600 Mbps declared on a Wi-Fi link
@@ -27,55 +30,6 @@ func TestRateGovernorCollapsesWhenDeclarationIsFarAbovePath(t *testing.T) {
 	}
 }
 
-func TestRateGovernorClimbsOnlyAfterTwoSaturatingSamples(t *testing.T) {
-	// Ceiling within reach, so the cautious step applies.
-	g := NewRateGovernor(30, 3, 40)
-
-	if r, changed, _ := g.Observe(31); changed {
-		t.Fatalf("one saturating sample moved rate to %d, want no change", r)
-	}
-	r, changed, _ := g.Observe(30)
-	if !changed || r != 34 {
-		t.Fatalf("second saturating sample: got %d changed=%v, want 34 true", r, changed)
-	}
-}
-
-func TestRateGovernorTakesABigStepFarBelowTheCeiling(t *testing.T) {
-	// The declaration has collapsed onto a bad link while the operator says the
-	// path can carry 400: one saturating sample earns a large step, because a
-	// probe at the declared rate can never reveal headroom above it.
-	g := NewRateGovernor(19, 3, 400)
-
-	r, changed, _ := g.Observe(19)
-	if !changed || r != 26 {
-		t.Fatalf("far-below climb: got %d changed=%v, want 26 true", r, changed)
-	}
-}
-
-func TestRateGovernorResetAnchorsOnTheFirstMeasurement(t *testing.T) {
-	// A 2.4GHz roam to 5GHz: declare the ceiling, then trust one measurement.
-	g := NewRateGovernor(19, 3, 400)
-	g.Reset(400)
-	if g.Rate() != 400 {
-		t.Fatalf("after reset: got %d, want 400", g.Rate())
-	}
-	r, changed, why := g.Observe(210)
-	if !changed || r != 242 || why == "" {
-		t.Fatalf("anchor: got %d changed=%v why=%q, want 242 true with a reason", r, changed, why)
-	}
-}
-
-func TestRateGovernorResetKeepsACeilingMeasurement(t *testing.T) {
-	g := NewRateGovernor(19, 3, 400)
-	g.Reset(400)
-	if r, changed, _ := g.Observe(400); changed {
-		t.Fatalf("measuring at the ceiling moved rate to %d, want no change", r)
-	}
-	if g.anchor {
-		t.Fatal("anchor was not consumed by the measurement")
-	}
-}
-
 func TestRateGovernorHoldsInsideTheBand(t *testing.T) {
 	g := NewRateGovernor(30, 3, 40)
 	for _, sample := range []float64{27, 28.5, 27.2} {
@@ -84,7 +38,7 @@ func TestRateGovernorHoldsInsideTheBand(t *testing.T) {
 		}
 	}
 	// Alternating samples must not accumulate a streak in either direction.
-	g.Observe(30) // saturating, hits=1
+	g.Observe(23) // shortfall, misses=1
 	if r, changed, _ := g.Observe(27); changed {
 		t.Fatalf("alternating sample moved rate to %d, want no change", r)
 	}
@@ -92,9 +46,21 @@ func TestRateGovernorHoldsInsideTheBand(t *testing.T) {
 
 func TestRateGovernorRespectsBounds(t *testing.T) {
 	g := NewRateGovernor(39, 3, 40)
-	g.Observe(40)
-	if r, _, _ := g.Observe(40); r != 40 {
-		t.Fatalf("climb past ceiling: got %d, want 40", r)
+	nodeRate := 39
+	for range recoveryHoldSamples {
+		g.sampleCycle(func() (governorSample, error) {
+			throughput := 32.0
+			if nodeRate == 40 {
+				throughput = 36
+			}
+			return governorSample{throughput, 100 * time.Millisecond}, nil
+		}, func(rate int) bool {
+			nodeRate = rate
+			return true
+		})
+	}
+	if nodeRate != 40 || g.Rate() != 40 {
+		t.Fatalf("trial did not stop at ceiling: target=%d node=%d", g.Rate(), nodeRate)
 	}
 
 	g = NewRateGovernor(3, 3, 600)
@@ -122,5 +88,19 @@ func TestRateGovernorStaysBoundedUnderJitter(t *testing.T) {
 		if before != after && (after > before*2 || after*2 < before) {
 			t.Fatalf("jitter caused a jump from %d to %d", before, after)
 		}
+	}
+}
+
+// Quality/what. Evidence from the old link cannot justify a rate change on
+// the new link, and losing a sample must not leave the connection at peak.
+func TestGovernorLinkResetKeepsRateAndClearsStreak(t *testing.T) {
+	g := NewRateGovernor(106, 3, 600)
+	g.Observe(78)
+	g.Reset()
+	if got := g.Rate(); got != 106 {
+		t.Fatalf("link reset declared %d Mbps, want 106", got)
+	}
+	if got, changed, _ := g.Observe(78); changed {
+		t.Fatalf("one shortfall on new link moved rate to %d", got)
 	}
 }

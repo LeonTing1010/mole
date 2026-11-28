@@ -15,8 +15,8 @@ type governorSample struct {
 	loaded time.Duration // zero when the short request did not complete during bulk
 }
 
-// Keep the 32 MiB reference burst on fast paths. On slow rungs budget eight
-// seconds at the declaration so the 20-second request timeout permits recovery.
+// Cap the eight-stream probe at 32 MiB, or about eight seconds of data at
+// the declared rate on slow links.
 func governorStreamBytes(rate int) int {
 	return min(4<<20, max(1, rate)*125000)
 }
@@ -64,34 +64,38 @@ func loadedKeeperLatency(ctx context.Context, client *http.Client, url string) t
 
 const (
 	recoveryHoldSamples = 3 // 30 minutes at the normal cadence
+	recoveryStep        = 1.35
 	recoveryMinGain     = 1.10
 )
 
-// sampleCycle performs the reversible trial in the same tick so a failed
-// candidate cannot remain the target for another ten minutes. setRate returns
-// true only after the node acknowledges that exact declaration.
+// sampleCycle re-declares the baseline before measuring, so an out-of-band
+// rate change cannot be mistaken for saturation at a lower cached rate.
+// A failed upward trial restores that baseline in the same tick.
 func (g *RateGovernor) sampleCycle(measure func() (governorSample, error), setRate func(int) bool) {
 	before := g.Rate()
+	if !setRate(before) {
+		g.Reset()
+		log.Printf("rate governor: hold ↓%d Mbps; baseline rate unconfirmed", before)
+		return
+	}
 	base, err := measure()
 	if err != nil {
-		g.neutral = 0
+		g.Reset()
 		log.Printf("rate governor: hold ↓%d Mbps; baseline probe failed: %v", before, err)
 		return
 	}
-	anchored := g.anchor
 	next, changed, why := g.Observe(base.mbps)
 	log.Printf("rate governor: sample ↓%d Mbps delivered %.1f Mbps, loaded %v, next ↓%d (%s)", before, base.mbps, base.loaded, next, why)
-	ratio := base.mbps / float64(before)
-	if anchored || changed || !g.farBelowCeiling() || ratio < govLowRatio || ratio >= govHighRatio || base.loaded <= 0 {
-		g.neutral = 0
+	candidate := g.clamp(int(float64(before)*recoveryStep) + 1)
+	if changed || candidate <= before || base.mbps < float64(before)*govLowRatio || base.loaded <= 0 {
+		g.ready = 0
 		return
 	}
-	g.neutral++
-	if g.neutral < recoveryHoldSamples {
+	g.ready++
+	if g.ready < recoveryHoldSamples {
 		return
 	}
-	g.neutral = 0
-	candidate := g.clamp(int(float64(before)*govFarClimbScale) + 1)
+	g.ready = 0
 	if setRate(candidate) {
 		trial, err := measure()
 		// Require meaningful throughput gain; allow modest RTT jitter at low

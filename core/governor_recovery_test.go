@@ -30,10 +30,12 @@ func TestGovernorRecoveryTrial(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			g := NewRateGovernor(73, 3, 600)
 			declared := 73
-			attempts := 0
+			trials := 0
 			set := func(n int) bool {
 				declared = n
-				attempts++
+				if n != 73 {
+					trials++
+				}
 				return !(tc.candidateFails && n != 73)
 			}
 			measure := func() (governorSample, error) {
@@ -47,12 +49,12 @@ func TestGovernorRecoveryTrial(t *testing.T) {
 			}
 			for i := 0; i < 3; i++ {
 				g.sampleCycle(measure, set)
-				if i < 2 && attempts != 0 {
+				if i < 2 && trials != 0 {
 					t.Fatal("trial before persistent neutral samples")
 				}
 			}
-			if (declared > 73) != tc.wantKeep || g.Rate() != declared || attempts == 0 {
-				t.Fatalf("declared=%d desired=%d pushes=%d", declared, g.Rate(), attempts)
+			if (declared > 73) != tc.wantKeep || g.Rate() != declared || trials == 0 {
+				t.Fatalf("declared=%d desired=%d trials=%d", declared, g.Rate(), trials)
 			}
 		})
 	}
@@ -109,4 +111,58 @@ type releaseOnClose struct {
 func (r *releaseOnClose) Close() error {
 	r.release()
 	return r.ReadCloser.Close()
+}
+
+// Quality/what-x-what. A keeper change must not turn a capped download into
+// evidence of saturation at the governor's old rate.
+func TestGovernorConfirmsBaselineBeforeMeasuring(t *testing.T) {
+	g := NewRateGovernor(106, 3, 600)
+	nodeRate := 125
+	g.sampleCycle(func() (governorSample, error) {
+		if nodeRate != 106 {
+			t.Errorf("measured at %d Mbps, want baseline 106 Mbps", nodeRate)
+		}
+		return governorSample{101, 100 * time.Millisecond}, nil
+	}, func(rate int) bool {
+		nodeRate = rate
+		return true
+	})
+	if g.Rate() != 106 {
+		t.Fatalf("one saturated baseline selected untested rate %d", g.Rate())
+	}
+}
+
+// Quality/what. An unconfirmed baseline cannot produce a rate decision.
+func TestGovernorSkipsUnconfirmedBaseline(t *testing.T) {
+	g := NewRateGovernor(106, 3, 600)
+	g.sampleCycle(func() (governorSample, error) {
+		t.Error("measured without confirmed pacing")
+		return governorSample{101, 100 * time.Millisecond}, nil
+	}, func(int) bool { return false })
+	if g.Rate() != 106 {
+		t.Fatalf("unconfirmed baseline moved rate to %d", g.Rate())
+	}
+}
+
+// Quality/what. Saturation earns the same reversible trial as other healthy
+// readings. A higher rate that makes loaded requests slower must be rolled back.
+func TestGovernorSaturationUsesRecoveryTrial(t *testing.T) {
+	g := NewRateGovernor(106, 3, 600)
+	nodeRate := 106
+	tried := false
+	for range 3 {
+		g.sampleCycle(func() (governorSample, error) {
+			if nodeRate == 106 {
+				return governorSample{101, 100 * time.Millisecond}, nil
+			}
+			tried = true
+			return governorSample{129, 200 * time.Millisecond}, nil
+		}, func(rate int) bool {
+			nodeRate = rate
+			return true
+		})
+	}
+	if !tried || g.Rate() != 106 || nodeRate != 106 {
+		t.Fatalf("trial=%v, target=%d, node=%d", tried, g.Rate(), nodeRate)
+	}
 }

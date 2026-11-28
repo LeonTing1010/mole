@@ -1548,17 +1548,11 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 		startupTick = timer.C
 	}
 
-	// Client-side rate governor (opt-in). When enabled it owns the declared
-	// REALITY rate, seeded from the configured value; otherwise the configured
-	// value stays a fixed pin. The governor runs on this goroutine only, so
-	// govRate needs no lock — it is read by apply below and written by the
-	// sampling branch in the same loop.
-	govRate := 0
+	// This goroutine owns the optional REALITY governor and its target rate.
 	var gov *RateGovernor
-	if s.realityRateAuto && s.realityRateMbps > 0 {
-		govRate = s.realityRateMbps
-		gov = NewRateGovernor(govRate, 3, s.governorCeiling(govRate))
-		govRate = gov.Rate()
+	if s.hasReality && s.realityRateAuto && s.realityRateMbps > 0 {
+		seed := s.realityRateMbps
+		gov = NewRateGovernor(seed, 3, s.governorCeiling(seed))
 	}
 	apply := func() {
 		generation := s.probeGeneration.Load()
@@ -1640,8 +1634,8 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 		if setting.Tune && s.startupTuneActive(leg) && s.hasReality {
 			tcpRate = s.schedule.StartupTuneBaseline(setting.Down, 0, now)
 		}
-		if govRate > 0 {
-			tcpRate = govRate
+		if gov != nil {
+			tcpRate = gov.Rate()
 		} else if s.realityRateMbps > 0 {
 			tcpRate = s.realityRateMbps
 		}
@@ -1770,21 +1764,14 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 			}
 			if sig := wifiLinkSignature(s.readWiFiPHY()); sig != phySig {
 				phySig = sig
-				// The previous declaration describes a different path. Neither a
-				// cut nor an incremental climb can find the new one from it, so
-				// declare the ceiling and let a single measurement correct it.
-				prev := govRate
-				gov.Reset(s.governorCeiling(govRate))
-				govRate = gov.Rate()
-				log.Printf("rate governor: local link changed (%s) — re-declaring ↓%d → ↓%d Mbps", describeLink(sig), prev, govRate)
-				apply()
+				gov.Reset()
+				log.Printf("rate governor: local link changed (%s) — reset samples at ↓%d Mbps", describeLink(sig), gov.Rate())
 			}
-			if usable := s.healthUsable(); !usable || pushedRate != govRate || unconfirmed != 0 {
-				gov.neutral = 0
-				log.Printf("rate governor: skipping ↓%d Mbps; health usable=%t, confirmed rate=%d, unconfirmed pushes=%d", govRate, usable, pushedRate, unconfirmed)
+			if !s.healthUsable() {
+				gov.Reset()
 				continue
 			}
-			bytesPerStream := governorStreamBytes(govRate)
+			bytesPerStream := governorStreamBytes(gov.Rate())
 			client := &http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
 			generation := s.probeGeneration.Load()
 			measure := func() (governorSample, error) {
@@ -1805,7 +1792,6 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 				return pushedRate == rate
 			}
 			gov.sampleCycle(measure, declare)
-			govRate = gov.Rate()
 			apply()
 		}
 	}

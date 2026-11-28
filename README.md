@@ -203,35 +203,19 @@ client-side governor instead:
 { "name": "icn-...", "reality_down_mbps": 35, "reality_rate_auto": true }
 ```
 
-`reality_down_mbps` then seeds the loop, and the peak profile is its ceiling.
-Every third supervisor tick the client measures what the tunnel actually
-delivers (8 concurrent streams, burst sized to about one second at the declared
-rate, capped at 6 MB) and moves the declaration:
+`reality_down_mbps` seeds the loop, and the peak profile is its ceiling.
+Every ten minutes, the client re-applies the current rate and waits for the
+keeper to confirm it before measuring eight concurrent downloads. This makes
+the governor the rate owner while automatic mode is enabled. A direct change
+to the keeper can be overwritten at the next sample.
 
-| Measured vs declared | Action |
-|---|---|
-| < 50% | cut to 25% of the declaration, floored at 1.5× measured |
-| 50–80%, two samples in a row | cut 15% |
-| 80–95% | hold |
-| ≥ 95%, one sample, below 75% of the ceiling | climb 35% |
-| ≥ 95%, two samples in a row | climb 12% |
-
-The asymmetry is deliberate: a collapsed link is felt immediately and is fixed
-on one sample, while jitter and transient lulls need corroboration so the loop
-does not chase noise in either direction. Climbing gets the same treatment from
-the other side — a probe taken at the declared rate can never measure more than
-that rate, so the loop has to overshoot on purpose to find headroom, and it
-overshoots in bigger steps when it is far below the ceiling. Without those big
-steps, recovering from a collapsed declaration on improved Wi-Fi would take
-hours of millimetric climbing.
-
-There is one thing no band handles well: a discrete jump. Moving from a 2.4GHz
-roam to 5GHz, or swapping Wi-Fi for a cable, changes the path by an order of
-magnitude, and the old declaration says nothing about the new one. The loop
-watches the radio's channel and band — not transmit rate or signal, which drift
-constantly — and on a change it re-declares the peak, then treats the very next
-measurement as authoritative instead of waiting an interval. That single
-overshoot is visible in the log as `local link changed ... re-declaring`.
+A channel or band change clears the sample streaks and keeps the current rate
+as the starting point. A severe throughput shortfall (below 50%) can lower the
+rate immediately. A smaller shortfall (below 80%) must occur on two consecutive
+samples. After three consecutive qualifying samples, the client tries one
+higher rate within the ceiling. It keeps the trial rate if measured throughput
+improves by at least 10% and the loaded keeper request stays within the latency
+allowance. A failed trial restores the baseline in the same cycle.
 
 Off by default — leaving `reality_rate_auto` unset keeps `reality_down_mbps` a
 fixed pin.
