@@ -277,6 +277,7 @@ mole server destroy   <name>
 mole server ls
 mole server sync      [--destroy-remote]
 mole server verify    <name> [--timeout 6m]
+mole server looking-glass      # direct ping and ICMP traceroute to Vultr Tokyo and Seoul
 mole server adopt     <reality-uri> [<hy2-uri>]
 mole server import    <config.json>
 mole server link      [name] [--hy2]

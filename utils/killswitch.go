@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -366,6 +367,28 @@ func UnloadKillSwitch() {
 		}
 		_ = os.Remove(pfTokenPath())
 	}
+}
+
+// AllowDirectProbeIP grants temporary access to a single measurement target.
+func AllowDirectProbeIP(ip netip.Addr) (func() error, error) {
+	noOp := func() error { return nil }
+	if !KillSwitchLoaded() {
+		return noOp, nil
+	}
+	out, err := pfctl("-a", pfAnchor, "-t", directTable, "-T", "add", ip.String())
+	if err != nil {
+		return nil, fmt.Errorf("allow Looking Glass target %s: %w (%s)", ip, err, strings.TrimSpace(out))
+	}
+	if !strings.Contains(out, "1/1 addresses added") {
+		return noOp, nil
+	}
+	return func() error {
+		out, err := pfctl("-a", pfAnchor, "-t", directTable, "-T", "delete", ip.String())
+		if err != nil {
+			return fmt.Errorf("remove Looking Glass access for %s: %w (%s)", ip, err, strings.TrimSpace(out))
+		}
+		return nil
+	}, nil
 }
 
 // KillSwitchLoaded reports whether this machine currently has our anchor
