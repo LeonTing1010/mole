@@ -544,8 +544,8 @@ func runDeploy(cmd *cobra.Command, _ []string) error {
 	// node — every leg reads silent and the address-vetting probe answers from
 	// one datacenter away in under a millisecond, so a healthy node fails
 	// verification and vetting both. Refuse up front.
-	if tunnelDaemonRunning() {
-		return fmt.Errorf("the tunnel is running; deploy-time probes to a new node would route through it and always fail — run mole down first")
+	if tunnelDaemonRunning() && !deployNoVerify {
+		return fmt.Errorf("the tunnel is running; deploy-time probes to a new node would route through it and always fail — run mole down first (or pass --no-verify to skip)")
 	}
 
 	region, _ := cmd.Flags().GetString("region")
