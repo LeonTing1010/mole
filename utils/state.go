@@ -55,6 +55,8 @@ type State struct {
 	LastProbeVerdict ProbeVerdict `json:"last_probe_verdict,omitempty"`
 	ConsecutiveFails int          `json:"consecutive_fails"`
 	ConsecutiveOK    int          `json:"consecutive_ok"`
+	// A detected uplink change retires delivery evidence until a new response.
+	PathRechecking bool `json:"path_rechecking,omitempty"`
 
 	// Keepalive fields track the in-tunnel keepalive that drives a tiny request
 	// through the proxy outbound to keep the hy2/QUIC session and its NAT
@@ -231,6 +233,7 @@ type Health string
 
 const (
 	HealthOK       Health = "healthy"
+	HealthChecking Health = "checking"
 	HealthVPSDown  Health = "vps-down"
 	HealthPathDead Health = "path-blackhole"
 	// HealthDegraded: the out-of-tunnel probe is missing replies but the tunnel
@@ -406,6 +409,9 @@ func (s *State) Health() Health {
 	// dead no matter how healthy a fresh probe datagram looks.
 	if s.KeepaliveFails >= KeepaliveFailThreshold {
 		return HealthPathDead
+	}
+	if s.PathRechecking {
+		return HealthChecking
 	}
 	if s.ConsecutiveFails >= ProbeSilentThreshold {
 		return HealthDegraded

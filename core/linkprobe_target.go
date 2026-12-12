@@ -18,6 +18,10 @@ func (s *Supervisor) invalidateLocalLinkLocked() {
 	s.linkGeneration.Add(1)
 	// An in-flight tunnel or throughput probe also belongs to the old path.
 	s.probeGeneration.Add(1)
+	s.state.ResetPathEvidence()
+	// Retire idle monitor connections and previously accumulated flood sightings.
+	s.tunnelClient().CloseIdleConnections()
+	_ = TakeFloodSightings()
 	s.state.ResetLink()
 	s.state.LinkGateway = ""
 	s.state.LinkLastAt = time.Time{}

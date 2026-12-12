@@ -971,10 +971,7 @@ func (s *Supervisor) keepaliveOnce() {
 		action = keepaliveLegAction(s.state.KeepaliveFails,
 			s.state.LastProbeVerdict == utils.ProbeAlive, !s.state.LinkBad, s.activeOnHy2(), s.onFallback(), utils.ReadLeg())
 	} else {
-		s.state.KeepaliveFails = 0
-		s.state.KeepaliveFailingSince = time.Time{}
-		s.state.LastKeepaliveMs = delay
-		s.state.LastKeepaliveError = ""
+		s.state.RecordKeepaliveSuccess(delay)
 	}
 	// UDP silence must not strand a failed fallback. Recovery still requires
 	// three authenticated delivery checks; a bare TCP listener is not enough.
@@ -1715,6 +1712,7 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 		}
 	}
 
+	healLinkGeneration := s.linkGeneration.Load()
 	// retune adjusts the backoff from the health the probes are already
 	// measuring, so a degrading path lowers its own ceiling instead of waiting
 	// for someone to notice. Deliberately slow in both directions and asymmetric
@@ -1722,14 +1720,23 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 	retune := func() {
 		s.stateMu.Lock()
 		h := s.state.Health()
-		s.stateMu.Unlock()
+		linkGeneration := s.linkGeneration.Load()
 		// Drained every tick whether or not it is read, so the count never
 		// straddles two ticks and one short burst cannot descend a rung by
 		// itself.
 		flooding := TakeFloodSightings() > 0
+		s.stateMu.Unlock()
+		if linkGeneration != healLinkGeneration {
+			// Retain the applied backoff but do not carry clean/bad streaks
+			// from the retired physical path into a new rate decision.
+			healLinkGeneration = linkGeneration
+			heal.bad, heal.good = 0, 0
+			backoff = heal.freeze()
+			return
+		}
 		// No uplink, or an uplink whose first hop is dropping packets: neither
 		// is evidence about the tunnel. See healState.freeze.
-		if h == utils.HealthNoLink || h == utils.HealthLocalLink {
+		if h == utils.HealthNoLink || h == utils.HealthLocalLink || h == utils.HealthChecking {
 			backoff = heal.freeze()
 			return
 		}
