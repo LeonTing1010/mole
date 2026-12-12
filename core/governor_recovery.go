@@ -50,13 +50,16 @@ func loadedKeeperLatency(ctx context.Context, client *http.Client, url string) t
 		return 0
 	}
 	start := time.Now()
-	resp, err := client.Do(req)
+	resp, err := fixedMeasurementClient(client).Do(req)
 	if err != nil {
 		return 0
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 0
+	}
 	n, err := io.Copy(io.Discard, io.LimitReader(resp.Body, 2))
-	if err != nil || resp.StatusCode != http.StatusOK || n != 1 || ctx.Err() != nil {
+	if err != nil || n != 1 || ctx.Err() != nil {
 		return 0
 	}
 	return time.Since(start)

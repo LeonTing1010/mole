@@ -9,20 +9,29 @@ import (
 )
 
 func TestStartupTuneRequiresRepeatableDownloadImprovement(t *testing.T) {
-	// Why: one fast burst or an incomplete transfer cannot justify moving real traffic.
+	// Why: one fast burst or an incomplete transfer cannot justify moving
+	// real traffic. A mathematically eliminated candidate cannot win later.
 	for _, test := range []struct {
 		name  string
 		rates []float64
+		order []int
 		want  int
 	}{
-		{"repeatable gain", []float64{100, 130, 108, 109, 132, 101}, 300},
-		{"one fast burst", []float64{100, 180, 108, 109, 104, 101}, 600},
-		{"failed candidate", []float64{100, 180, 108, 109, 0, 101}, 600},
-		{"failed baseline", []float64{0, 180, 108, 109, 160, 101}, 600},
+		{"repeatable gain", []float64{100, 130, 108, 132, 101}, []int{600, 300, 200, 300, 600}, 300},
+		{"one fast burst", []float64{100, 180, 108, 104, 101}, []int{600, 300, 200, 300, 600}, 600},
+		{"failed candidate", []float64{100, 180, 108, 0}, []int{600, 300, 200, 300}, 600},
+		{"failed baseline", []float64{0}, []int{600}, 600},
+		{"no qualifying candidate", []float64{100, 120, 119}, []int{600, 300, 200}, 600},
+		{"both qualify", []float64{100, 130, 150, 155, 135, 100}, []int{600, 300, 200, 200, 300, 600}, 200},
+		{"failed second baseline", []float64{100, 130, 108, 132, 0}, []int{600, 300, 200, 300, 600}, 600},
+		{"tie preserves order", []float64{100, 140, 140, 140, 140, 100}, []int{600, 300, 200, 200, 300, 600}, 300},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var order []int
 			got := measureStartupCeiling(context.Background(), []int{600, 300, 200}, func(_ context.Context, rung int) (float64, error) {
+				if len(order) >= len(test.rates) {
+					t.Fatal("unexpected extra download")
+				}
 				rate := test.rates[len(order)]
 				order = append(order, rung)
 				if rate == 0 {
@@ -30,8 +39,8 @@ func TestStartupTuneRequiresRepeatableDownloadImprovement(t *testing.T) {
 				}
 				return rate, nil
 			})
-			if got != test.want || !slices.Equal(order, []int{600, 300, 200, 200, 300, 600}) {
-				t.Fatalf("selected %d with order %v, want %d", got, order, test.want)
+			if got != test.want || !slices.Equal(order, test.order) {
+				t.Fatalf("selected %d with order %v, want %d order %v", got, order, test.want, test.order)
 			}
 		})
 	}

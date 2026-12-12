@@ -1773,9 +1773,15 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 			bytesPerStream := governorStreamBytes(gov.Rate())
 			client := &http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
 			generation := s.probeGeneration.Load()
+			pathStable := func() bool {
+				return ctx.Err() == nil && generation == s.probeGeneration.Load() && s.healthUsable()
+			}
 			measure := func() (governorSample, error) {
+				if !pathStable() {
+					return governorSample{}, fmt.Errorf("path changed or became unhealthy before measurement")
+				}
 				result, err := measureGovernor(ctx, client, fmt.Sprintf("http://127.0.0.1:%d", BrutalKeeperPort), bytesPerStream)
-				if err == nil && (ctx.Err() != nil || generation != s.probeGeneration.Load() || !s.healthUsable()) {
+				if err == nil && !pathStable() {
 					return result, fmt.Errorf("path changed or became unhealthy during measurement")
 				}
 				return result, err

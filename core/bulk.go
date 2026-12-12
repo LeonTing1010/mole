@@ -37,12 +37,7 @@ func bulkConcurrent(ctx context.Context, client *http.Client, baseURL string, n,
 	// immediately, but join every worker before allowing the caller to retune.
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	// A redirect is not a measurement of the selected node/transport. Copy
-	// the client so callers can continue using their original redirect policy.
-	measurementClient := *client
-	measurementClient.CheckRedirect = func(*http.Request, []*http.Request) error {
-		return http.ErrUseLastResponse
-	}
+	measurementClient := fixedMeasurementClient(client)
 	var wg sync.WaitGroup
 	var errs int32
 	fail := func() {
@@ -88,4 +83,14 @@ func bulkConcurrent(ctx context.Context, client *http.Client, baseURL string, n,
 	}
 	totalBytes := int64(n) * int64(bytesPerStream)
 	return float64(totalBytes*8) / elapsed / 1e6, nil
+}
+
+// A redirect is not a measurement of the selected node/transport. Copy the
+// client so callers can continue using their original redirect policy.
+func fixedMeasurementClient(client *http.Client) *http.Client {
+	measurementClient := *client
+	measurementClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	return &measurementClient
 }

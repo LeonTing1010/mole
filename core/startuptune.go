@@ -101,33 +101,60 @@ func startupTuneCandidates(rungs []int, baseline int) []int {
 	return result
 }
 
-// Reverse the order in the second pass to reduce sensitivity to changing
-// conditions. Require a material win in both passes and two valid baselines.
+// A candidate must beat the baseline in both passes. Eliminate impossible
+// winners after the first pass, preserving the reverse order for survivors.
+// A failed baseline invalidates the comparison; never spend more bandwidth
+// on a comparison that cannot authorize a change.
 func measureStartupCeiling(ctx context.Context, candidates []int, measure func(context.Context, int) (float64, error)) int {
 	baseline := candidates[0]
-	samples := make([][2]float64, len(candidates))
-	for pass := range 2 {
-		for i := range candidates {
-			if ctx.Err() != nil {
-				return baseline
-			}
-			index := i
-			if pass == 1 {
-				index = len(candidates) - 1 - i
-			}
-			if speed, err := measure(ctx, candidates[index]); err == nil && speed > 0 {
-				samples[index][pass] = speed
-			}
+	sample := func(rung int) float64 {
+		if ctx.Err() != nil {
+			return 0
+		}
+		speed, err := measure(ctx, rung)
+		if err != nil || !(speed > 0) || ctx.Err() != nil {
+			return 0
+		}
+		return speed
+	}
+	firstBase := sample(baseline)
+	if firstBase == 0 {
+		return baseline
+	}
+	type qualified struct {
+		rung int
+		gain float64
+	}
+	var survivors []qualified
+	for _, rung := range candidates[1:] {
+		if gain := sample(rung) / firstBase; gain > startupTuneGain {
+			survivors = append(survivors, qualified{rung, gain})
 		}
 	}
-	if ctx.Err() != nil || samples[0][0] == 0 || samples[0][1] == 0 {
+	if len(survivors) == 0 || ctx.Err() != nil {
+		return baseline
+	}
+	// Reverse the order, then repeat the baseline. A candidate that failed
+	// either pass cannot win, even if its other sample was very fast.
+	second := make([]float64, len(survivors))
+	any := false
+	for i := len(survivors) - 1; i >= 0; i-- {
+		second[i] = sample(survivors[i].rung)
+		any = any || second[i] > 0
+	}
+	if !any {
+		return baseline
+	}
+	secondBase := sample(baseline)
+	if secondBase == 0 {
 		return baseline
 	}
 	winner, best := baseline, startupTuneGain
-	for i, sample := range samples[1:] {
-		gain := min(sample[0]/samples[0][0], sample[1]/samples[0][1])
+	// Keep the original tie-breaking order and two-pass minimum gain rule.
+	for i, candidate := range survivors {
+		gain := min(candidate.gain, second[i]/secondBase)
 		if gain > best {
-			winner, best = candidates[i+1], gain
+			winner, best = candidate.rung, gain
 		}
 	}
 	return winner
