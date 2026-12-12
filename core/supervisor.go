@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -1355,7 +1356,7 @@ func (s *Supervisor) enterFallback(generation uint64, cause string) {
 		return
 	}
 	// Do not announce a fallback before the local selector acknowledges it.
-	if err := s.clash.SelectProxy(ProxySelectorTag, target); err != nil {
+	if err := s.clash.selectAutomaticProxy(context.Background(), target); err != nil {
 		log.Printf("fallback: select %s failed: %v — retaining prior decision", target, err)
 		return
 	}
@@ -1412,6 +1413,9 @@ func (s *Supervisor) tryReturnToPrimary() {
 		}
 	}
 	if err := s.verifyRecoveryFor(generation); err != nil {
+		if errors.Is(err, errObsoleteLegDecision) {
+			return
+		}
 		dwell, current := s.extendFallbackFor(generation)
 		if !current {
 			return
@@ -1429,7 +1433,7 @@ func (s *Supervisor) handoffToPrimary(generation uint64, reason string) {
 	if !s.legDecisionCurrent(generation, true) {
 		return
 	}
-	if err := s.clash.SelectProxy(ProxySelectorTag, RealityLegTag); err != nil {
+	if err := s.clash.selectAutomaticProxy(context.Background(), RealityLegTag); err != nil {
 		log.Printf("fallback: primary selection failed (%v); retaining fallback", err)
 		return
 	}
@@ -1687,7 +1691,7 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 			return
 		}
 		if member != live {
-			if err := s.clash.SelectProxy(ProxySelectorTag, member); err != nil {
+			if err := s.clash.selectAutomaticProxy(ctx, member); err != nil {
 				log.Printf("bandwidth scheduler: select %s failed: %v", member, err)
 				return
 			}

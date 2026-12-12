@@ -2,6 +2,7 @@ package core
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 )
@@ -65,5 +66,21 @@ func TestLegMeasurementsStopOnCancellation(t *testing.T) {
 	err = verifyLegRecovery(func() (time.Duration, error) { return time.Millisecond, nil }, func() error { return stopped })
 	if !errors.Is(err, stopped) {
 		t.Fatal("recovery ignored cancellation")
+	}
+}
+
+func TestObsoleteLegMeasurementAbortsWholeComparison(t *testing.T) {
+	for stop := 1; stop <= 2*legGateProbes; stop++ {
+		calls := 0
+		_, _, err := measureLegs(func(int) (time.Duration, error) {
+			calls++
+			if calls == stop {
+				return 0, fmt.Errorf("path retired: %w", errObsoleteLegDecision)
+			}
+			return time.Millisecond, nil
+		}, func() error { return nil })
+		if !errors.Is(err, errObsoleteLegDecision) || calls != stop {
+			t.Fatalf("stop=%d calls=%d err=%v", stop, calls, err)
+		}
 	}
 }

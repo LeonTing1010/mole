@@ -73,6 +73,17 @@ func (c *ClashClient) SelectProxy(selector, member string) error {
 	return c.selectProxy(context.Background(), selector, member)
 }
 
+// Automatic commits hold a local decision gate shared with uplink invalidation.
+// Bound only the loopback control request, not external probes or manual CLI
+// commands. A timeout is an ambiguous write, never an acknowledgement.
+const automaticSelectorTimeout = time.Second
+
+func (c *ClashClient) selectAutomaticProxy(parent context.Context, member string) error {
+	ctx, cancel := context.WithTimeout(parent, automaticSelectorTimeout)
+	defer cancel()
+	return c.selectProxy(ctx, ProxySelectorTag, member)
+}
+
 func (c *ClashClient) selectProxy(ctx context.Context, selector, member string) error {
 	body, _ := json.Marshal(map[string]string{"name": member})
 	u := fmt.Sprintf("%s/proxies/%s", c.base, url.PathEscape(selector))
