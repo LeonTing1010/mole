@@ -107,6 +107,8 @@ class MeasureTests(unittest.TestCase):
         self.assertEqual(report["legs"][8098]["timed_out"], 1)
         self.assertEqual(report["legs"][8098]["errors"], [])
         self.assertLess(report["delivered_bytes"], 65536)
+        self.assertIsNone(report["aggregate_mbps"])
+        self.assertIsNone(report["legs"][8098]["mbps"])
 
     def test_short_body_is_explicit_failure(self):
         class Opener:
@@ -119,9 +121,11 @@ class MeasureTests(unittest.TestCase):
         self.assertEqual(report["stop_reason"], "request_error")
         self.assertFalse(report["complete"])
         self.assertEqual(report["legs"][8098]["failed"], 1)
+        self.assertEqual(report["delivered_bytes"], len(b"short"))
+        self.assertIsNone(report["aggregate_mbps"])
 
     def test_cli_returns_failure_for_error_free_partial_transfer(self):
-        report = {"aggregate_mbps": 1, "elapsed_seconds": 1, "legs": {},
+        report = {"aggregate_mbps": None, "elapsed_seconds": 1, "legs": {}, "delivered_bytes": 1024,
                   "new_enobufs_lines": 0, "complete": False, "stop_reason": "deadline"}
         with tempfile.TemporaryDirectory() as directory:
             with mock.patch.object(measure.sys, "argv", ["measure-dual.py", "--output", directory + "/r.json"]), \

@@ -121,12 +121,12 @@ def run_phase(name, ports, seconds, budget, workers, watch=None,
         # Exclude supervisory polling and executor teardown from payload time.
         finished = max(job.result() for job in jobs)
     elapsed = finished - began
-    for value in stats.values():
-        value["mbps"] = value["bytes"] * 8 / elapsed / 1e6
     delivered = sum(value["bytes"] for value in stats.values())
     enobufs = (watch.poll() - before) if watch else 0
     errors = sum(len(value["errors"]) for value in stats.values())
     complete = delivered == budget and not errors and not enobufs
+    for value in stats.values():
+        value["mbps"] = value["bytes"] * 8 / elapsed / 1e6 if complete else None
     if enobufs:
         reason = "enobufs"
     elif errors:
@@ -138,7 +138,7 @@ def run_phase(name, ports, seconds, budget, workers, watch=None,
     return {"phase": name, "elapsed_seconds": elapsed, "legs": stats,
             "total_connections": len(ports) * workers,
             "connections_per_leg": workers,
-            "aggregate_mbps": sum(value["mbps"] for value in stats.values()),
+            "aggregate_mbps": delivered * 8 / elapsed / 1e6 if complete else None,
             "complete": complete, "stop_reason": reason,
             "budget_bytes": budget, "delivered_bytes": delivered,
             "budget_reserved_bytes": budget - remaining,
@@ -169,7 +169,8 @@ def main():
         phase["state_before"], phase["state_after"] = before, state_summary()
         report["phases"].append(phase)
         errors = sum(len(v["errors"]) for v in phase["legs"].values())
-        result = f"合计 {phase['aggregate_mbps']:.1f} Mbps" if phase["complete"] else f"未完成（{phase['stop_reason']}），已收数据速率 {phase['aggregate_mbps']:.1f} Mbps，不作为容量结果"
+        result = (f"合计 {phase['aggregate_mbps']:.1f} Mbps" if phase["complete"] else
+                  f"未完成（{phase['stop_reason']}），已收 {phase['delivered_bytes']} 字节")
         print(f"{name}: {result} / {phase['elapsed_seconds']:.1f}s; "
               f"收齐预算 {phase['complete']}; 错误 {errors}; "
               f"新增 ENOBUFS {phase['new_enobufs_lines']}", flush=True)
