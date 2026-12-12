@@ -17,6 +17,13 @@ func TestNetworkTuningReportsEffectiveQueue(t *testing.T) {
 	for name, body := range map[string]string{"ip": `echo '[{"dev":"eth0"}]'`, "tc": `echo '[{"kind":"fq_codel","root":true}]'`, "sysctl": `case "$2" in net.core.default_qdisc) echo fq;; net.ipv4.tcp_congestion_control) echo bbr;; *) echo 3;; esac`, "systemctl": `echo active`, "sing-box": `echo sing-box-1.14.4`, "hysteria": `echo hysteria-2.13.0`, "ss": `echo brutal`} {
 		os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+body+"\n"), 0700)
 	}
+	for _, name := range []string{"uptime", "vmstat"} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\ntouch \"$MOLE_TEST_TELEMETRY_SUBPROCESS\"\nexit 1\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	marker := filepath.Join(root, "telemetry-subprocess")
+	t.Setenv("MOLE_TEST_TELEMETRY_SUBPROCESS", marker)
 	script := strings.ReplaceAll(nodeNetworkStatePython, "/var/log/mole/network-apply.status", filepath.Join(root, "apply.status"))
 	os.WriteFile(filepath.Join(root, "apply.status"), []byte("applied"), 0600)
 	cmd := exec.Command("python3", "-c", script)
@@ -24,6 +31,13 @@ func TestNetworkTuningReportsEffectiveQueue(t *testing.T) {
 	out, err := cmd.Output()
 	if err != nil {
 		t.Fatal(err)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("optional telemetry started a subprocess: %v", err)
+	}
+	var telemetry map[string]json.RawMessage
+	if err = json.Unmarshal(out, &telemetry); err != nil || string(telemetry["cpu_idle_pct"]) != "null" || len(telemetry["load"]) == 0 {
+		t.Fatalf("one-shot telemetry must report load and unknown interval CPU idle: %s %v", out, err)
 	}
 	var report nodeTuningReport
 	if err = json.Unmarshal(out, &report); err != nil {

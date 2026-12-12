@@ -94,6 +94,8 @@ type Supervisor struct {
 	// Incremented at handoff so an in-flight request on the old leg cannot
 	// add its result to the new leg's fresh window or keepalive streak.
 	probeGeneration atomic.Uint64
+	// Physical-link changes invalidate gateway evidence independently of leg switches.
+	linkGeneration atomic.Uint64
 	// lastHealth (guarded by stateMu) is the previously observed synthesized
 	// verdict, kept so flips get one durable log line — state.json is
 	// overwritten in place, so the log is the only history of transitions.
@@ -550,6 +552,7 @@ func (s *Supervisor) runProbe(ctx context.Context) {
 }
 
 func (s *Supervisor) probeOnce() {
+	generation := s.probeGeneration.Load()
 	var (
 		delay   int
 		verdict utils.ProbeVerdict
@@ -572,6 +575,9 @@ func (s *Supervisor) probeOnce() {
 	}
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
+	if generation != s.probeGeneration.Load() {
+		return
+	}
 
 	s.state.LastProbeAt = time.Now()
 	s.state.LastProbeVerdict = verdict
@@ -868,6 +874,7 @@ func (s *Supervisor) runLinkWatch(ctx context.Context) {
 		if now == last {
 			continue
 		}
+		s.invalidateLocalLink()
 		switch {
 		case now == "":
 			log.Printf("uplink lost (was %s) — the tunnel cannot recover until it returns; this is local, not the path", last)
@@ -1773,9 +1780,15 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 			bytesPerStream := governorStreamBytes(gov.Rate())
 			client := &http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
 			generation := s.probeGeneration.Load()
+			pathStable := func() bool {
+				return ctx.Err() == nil && generation == s.probeGeneration.Load() && s.healthUsable()
+			}
 			measure := func() (governorSample, error) {
+				if !pathStable() {
+					return governorSample{}, fmt.Errorf("path changed or became unhealthy before measurement")
+				}
 				result, err := measureGovernor(ctx, client, fmt.Sprintf("http://127.0.0.1:%d", BrutalKeeperPort), bytesPerStream)
-				if err == nil && (ctx.Err() != nil || generation != s.probeGeneration.Load() || !s.healthUsable()) {
+				if err == nil && !pathStable() {
 					return result, fmt.Errorf("path changed or became unhealthy during measurement")
 				}
 				return result, err

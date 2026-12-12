@@ -57,7 +57,7 @@ def run_phase(name, ports, seconds, budget, workers, watch=None,
     began = time.monotonic()
     deadline = began + seconds
 
-    def worker(port):
+    def transfer(port):
         nonlocal remaining
         opener = (opener_factory() if opener_factory else
                   urllib.request.build_opener(urllib.request.ProxyHandler({})))
@@ -94,6 +94,7 @@ def run_phase(name, ports, seconds, budget, workers, watch=None,
                 with lock:
                     stats[port]["failed"] += 1
                     stats[port]["errors"].append(str(error)[:240])
+                stop.set()
                 return
             else:
                 if received != size:
@@ -101,6 +102,10 @@ def run_phase(name, ports, seconds, budget, workers, watch=None,
                         key = "timed_out" if time.monotonic() >= deadline else "aborted"
                         stats[port][key] += 1
                     return
+
+    def worker(port):
+        transfer(port)
+        return time.monotonic()
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(ports) * workers) as pool:
         jobs = [pool.submit(worker, port) for port in ports for _ in range(workers)]
@@ -112,16 +117,16 @@ def run_phase(name, ports, seconds, budget, workers, watch=None,
                 stop.set()
             if time.monotonic() >= deadline:
                 stop.set()
-            stop.wait(0.1) if not stop.is_set() else time.sleep(0.1)
-        for job in jobs:
-            job.result()
-    elapsed = time.monotonic() - began
-    for value in stats.values():
-        value["mbps"] = value["bytes"] * 8 / elapsed / 1e6
+            concurrent.futures.wait(jobs, timeout=0.1)
+        # Exclude supervisory polling and executor teardown from payload time.
+        finished = max(job.result() for job in jobs)
+    elapsed = finished - began
     delivered = sum(value["bytes"] for value in stats.values())
     enobufs = (watch.poll() - before) if watch else 0
     errors = sum(len(value["errors"]) for value in stats.values())
     complete = delivered == budget and not errors and not enobufs
+    for value in stats.values():
+        value["mbps"] = value["bytes"] * 8 / elapsed / 1e6 if complete else None
     if enobufs:
         reason = "enobufs"
     elif errors:
@@ -133,7 +138,7 @@ def run_phase(name, ports, seconds, budget, workers, watch=None,
     return {"phase": name, "elapsed_seconds": elapsed, "legs": stats,
             "total_connections": len(ports) * workers,
             "connections_per_leg": workers,
-            "aggregate_mbps": sum(value["mbps"] for value in stats.values()),
+            "aggregate_mbps": delivered * 8 / elapsed / 1e6 if complete else None,
             "complete": complete, "stop_reason": reason,
             "budget_bytes": budget, "delivered_bytes": delivered,
             "budget_reserved_bytes": budget - remaining,
@@ -164,7 +169,8 @@ def main():
         phase["state_before"], phase["state_after"] = before, state_summary()
         report["phases"].append(phase)
         errors = sum(len(v["errors"]) for v in phase["legs"].values())
-        result = f"合计 {phase['aggregate_mbps']:.1f} Mbps" if phase["complete"] else f"未完成（{phase['stop_reason']}），已收数据速率 {phase['aggregate_mbps']:.1f} Mbps，不作为容量结果"
+        result = (f"合计 {phase['aggregate_mbps']:.1f} Mbps" if phase["complete"] else
+                  f"未完成（{phase['stop_reason']}），已收 {phase['delivered_bytes']} 字节")
         print(f"{name}: {result} / {phase['elapsed_seconds']:.1f}s; "
               f"收齐预算 {phase['complete']}; 错误 {errors}; "
               f"新增 ENOBUFS {phase['new_enobufs_lines']}", flush=True)

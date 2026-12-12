@@ -33,8 +33,17 @@ func bulkConcurrent(ctx context.Context, client *http.Client, baseURL string, n,
 		return 0, fmt.Errorf("stream count and payload size must be positive")
 	}
 
+	// A single failed stream invalidates the entire sample. Cancel its siblings
+	// immediately, but join every worker before allowing the caller to retune.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	measurementClient := fixedMeasurementClient(client)
 	var wg sync.WaitGroup
 	var errs int32
+	fail := func() {
+		atomic.AddInt32(&errs, 1)
+		cancel()
+	}
 	bulkURL := fmt.Sprintf("%s/bulk?bytes=%d", baseURL, bytesPerStream)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, bulkURL, nil)
 	if err != nil {
@@ -45,15 +54,19 @@ func bulkConcurrent(ctx context.Context, client *http.Client, baseURL string, n,
 	for range n {
 		go func() {
 			defer wg.Done()
-			resp, err := client.Do(req.Clone(ctx))
+			resp, err := measurementClient.Do(req.Clone(ctx))
 			if err != nil {
-				atomic.AddInt32(&errs, 1)
+				fail()
+				return
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				fail()
 				return
 			}
 			received, readErr := io.Copy(io.Discard, io.LimitReader(resp.Body, int64(bytesPerStream)+1))
-			resp.Body.Close()
-			if resp.StatusCode != http.StatusOK || readErr != nil || received != int64(bytesPerStream) {
-				atomic.AddInt32(&errs, 1)
+			if readErr != nil || received != int64(bytesPerStream) {
+				fail()
 			}
 		}()
 	}
@@ -70,4 +83,14 @@ func bulkConcurrent(ctx context.Context, client *http.Client, baseURL string, n,
 	}
 	totalBytes := int64(n) * int64(bytesPerStream)
 	return float64(totalBytes*8) / elapsed / 1e6, nil
+}
+
+// A redirect is not a measurement of the selected node/transport. Copy the
+// client so callers can continue using their original redirect policy.
+func fixedMeasurementClient(client *http.Client) *http.Client {
+	measurementClient := *client
+	measurementClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	return &measurementClient
 }

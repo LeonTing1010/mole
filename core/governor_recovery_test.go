@@ -159,3 +159,20 @@ func TestGovernorSaturationUsesRecoveryTrial(t *testing.T) {
 		t.Fatalf("trial=%v, target=%d, node=%d", tried, g.Rate(), nodeRate)
 	}
 }
+
+func TestLoadedKeeperLatencyRejectsRedirect(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("loaded keeper probe followed a redirect")
+		io.WriteString(w, "x")
+	}))
+	defer target.Close()
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusFound)
+	}))
+	defer source.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if delay := loadedKeeperLatency(ctx, source.Client(), source.URL); delay != 0 {
+		t.Fatalf("redirect qualified as loaded latency: %v", delay)
+	}
+}
