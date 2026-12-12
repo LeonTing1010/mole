@@ -1,11 +1,15 @@
 package core
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // Quality/what-x-what. Why: complete fast downloads must reach the governor;
@@ -60,3 +64,57 @@ func TestFastBulkStillRejectsFailedOrIncompletePayloads(t *testing.T) {
 type bulkBrokenReader struct{}
 
 func (bulkBrokenReader) Read([]byte) (int, error) { return 0, fmt.Errorf("body interrupted") }
+
+// An invalid sample cannot justify any rate change. Its remaining streams
+// must stop before the caller's deadline, even if one is stuck in a dial.
+func TestBulkFailureCancelsSiblingStreams(t *testing.T) {
+	var calls atomic.Int32
+	entered := make(chan struct{})
+	stopped := make(chan struct{})
+	var bodyRead atomic.Bool
+	client := &http.Client{Transport: bulkSpeedTransport(func(r *http.Request) (*http.Response, error) {
+		if calls.Add(1) == 1 {
+			<-entered
+			return &http.Response{StatusCode: 503, Header: make(http.Header), Body: io.NopCloser(bulkUnexpectedReader{&bodyRead})}, nil
+		}
+		close(entered)
+		<-r.Context().Done()
+		close(stopped)
+		return nil, r.Context().Err()
+	})}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	rate, err := bulkConcurrent(ctx, client, "http://sample.invalid", 2, 1024)
+	if err == nil || rate != 0 || ctx.Err() != nil || bodyRead.Load() {
+		t.Fatalf("failed sample not aborted: rate=%v err=%v parent=%v bodyRead=%v", rate, err, ctx.Err(), bodyRead.Load())
+	}
+	select {
+	case <-stopped:
+	default:
+		t.Fatal("measurement returned before sibling stopped")
+	}
+}
+
+type bulkUnexpectedReader struct{ read *atomic.Bool }
+
+func (r bulkUnexpectedReader) Read([]byte) (int, error) {
+	r.read.Store(true)
+	return 0, io.EOF
+}
+
+func TestBulkDoesNotFollowRedirect(t *testing.T) {
+	var redirected atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirected.Add(1)
+		fmt.Fprint(w, strings.Repeat("x", 1024))
+	}))
+	defer target.Close()
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusFound)
+	}))
+	defer source.Close()
+	rate, err := bulkConcurrentWithClient(source.Client(), source.URL, 1, 1024)
+	if err == nil || rate != 0 || redirected.Load() != 0 {
+		t.Fatalf("redirect accepted: rate=%v err=%v redirected=%d", rate, err, redirected.Load())
+	}
+}
