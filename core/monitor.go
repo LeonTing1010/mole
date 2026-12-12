@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -46,7 +47,9 @@ func (s *Supervisor) recoverPrimary(generation uint64) {
 		return
 	}
 	if err := s.verifyRecoveryFor(generation); err != nil {
-		log.Printf("fallback: REALITY delivery not recovered (%v); retaining HY2 and its failure evidence", err)
+		if !errors.Is(err, errObsoleteLegDecision) {
+			log.Printf("fallback: REALITY delivery not recovered (%v); retaining HY2 and its failure evidence", err)
+		}
 		return
 	}
 	s.handoffToPrimary(generation, "unhealthy HY2 fallback; REALITY passed three spaced authenticated delivery checks")

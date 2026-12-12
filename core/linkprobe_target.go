@@ -15,12 +15,11 @@ type linkProbeTarget struct {
 }
 
 func (s *Supervisor) invalidateLocalLinkLocked() {
+	s.tunnelClient().CloseIdleConnections()
 	s.linkGeneration.Add(1)
 	// An in-flight tunnel or throughput probe also belongs to the old path.
 	s.probeGeneration.Add(1)
 	s.state.ResetPathEvidence()
-	// Retire idle monitor connections and previously accumulated flood sightings.
-	s.tunnelClient().CloseIdleConnections()
 	_ = TakeFloodSightings()
 	s.state.ResetLink()
 	s.state.LinkGateway = ""
@@ -30,8 +29,6 @@ func (s *Supervisor) invalidateLocalLinkLocked() {
 }
 
 func (s *Supervisor) invalidateLocalLink() {
-	s.legDecisionMu.Lock()
-	defer s.legDecisionMu.Unlock()
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
 	s.invalidateLocalLinkLocked()
@@ -46,8 +43,6 @@ func (s *Supervisor) refreshLinkProbeTarget(previous linkProbeTarget, lookup fun
 	if err != nil || gateway == "" || ifname == "" {
 		gateway, ifname = "", ""
 	}
-	s.legDecisionMu.Lock()
-	defer s.legDecisionMu.Unlock()
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
 	if generation != s.linkGeneration.Load() {

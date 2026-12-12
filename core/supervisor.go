@@ -97,7 +97,7 @@ type Supervisor struct {
 	probeGeneration atomic.Uint64
 	// Physical-link changes invalidate gateway evidence independently of leg switches.
 	linkGeneration atomic.Uint64
-	// Serialize detected uplink changes and local automatic selector commits.
+	// Serialize local automatic selector commits.
 	// Network qualification and pre-warming must remain outside this gate.
 	legDecisionMu sync.Mutex
 	// lastHealth (guarded by stateMu) is the previously observed synthesized
@@ -1356,15 +1356,11 @@ func (s *Supervisor) enterFallback(generation uint64, cause string) {
 		return
 	}
 	// Do not announce a fallback before the local selector acknowledges it.
-	if err := s.clash.selectAutomaticProxy(context.Background(), target); err != nil {
+	dwell, err := s.commitLegDecision(generation, false, target)
+	if err != nil {
 		log.Printf("fallback: select %s failed: %v — retaining prior decision", target, err)
 		return
 	}
-	s.fallbackMu.Lock()
-	s.fallback.enter(time.Now())
-	dwell := s.fallback.dwell
-	s.fallbackMu.Unlock()
-	s.resetKeepaliveCount()
 	log.Printf("fallback: %s — moving to the hy2 ladder (%s) for %s", cause, target, dwell)
 	go s.diagnoseRealityPort(s.probeGeneration.Load())
 }
@@ -1433,11 +1429,11 @@ func (s *Supervisor) handoffToPrimary(generation uint64, reason string) {
 	if !s.legDecisionCurrent(generation, true) {
 		return
 	}
-	if err := s.clash.selectAutomaticProxy(context.Background(), RealityLegTag); err != nil {
+	if _, err := s.commitLegDecision(generation, true, RealityLegTag); err != nil {
 		log.Printf("fallback: primary selection failed (%v); retaining fallback", err)
 		return
 	}
-	s.releaseFallbackLocked(reason)
+	log.Printf("fallback: released — %s", reason)
 }
 
 // noteRealityServerDown records (or clears, with "") the out-of-tunnel
@@ -1511,10 +1507,15 @@ func (s *Supervisor) releaseFallbackLocked(reason string) {
 // on the new one read as a continuing failure and could re-trip the very
 // threshold that caused the switch.
 func (s *Supervisor) resetKeepaliveCount() {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	s.resetKeepaliveCountLocked()
+}
+
+func (s *Supervisor) resetKeepaliveCountLocked() {
 	// A selector change leaves existing flows on their old outbound. Close
 	// only this monitor's idle connection so its next beat tests the new leg.
 	s.tunnelClient().CloseIdleConnections()
-	s.stateMu.Lock()
 	s.probeGeneration.Add(1)
 	s.state.KeepaliveFails = 0
 	s.state.KeepaliveFailingSince = time.Time{}
@@ -1524,7 +1525,6 @@ func (s *Supervisor) resetKeepaliveCount() {
 	// one traffic is on now. See State.ResetDials for the episode.
 	s.state.ResetDials()
 	s.noteHealthLocked()
-	s.stateMu.Unlock()
 }
 
 // runBandwidthScheduler points the `proxy` selector at the ladder rung carrying
@@ -1576,8 +1576,10 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 		}
 		gov = NewRateGovernor(start, 3, s.schedule.RealityRateCeiling(seed))
 	}
-	apply := func() {
-		generation := s.probeGeneration.Load()
+	apply := func(generation uint64) {
+		if generation != s.probeGeneration.Load() {
+			return
+		}
 		pacingChanged := false
 		now := time.Now()
 		member := s.schedule.Member(now)
@@ -1642,10 +1644,10 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 		// daemon without signalling it. Either pin also releases a fallback in
 		// progress — otherwise the pin would select a leg here every tick while
 		// the failover still believed it owned the decision.
-		// Above all of it sits `mole leg`. A leg pin is not evidence, it is
-		// instruction, so it is read last and wins. Also re-read every tick
-		// so `mole leg` takes on a running daemon without signalling it.
 		member, name = s.schedulerPickLeg(member, name)
+		if generation != s.probeGeneration.Load() {
+			return
+		}
 		// `down` is kept whichever leg carries traffic: since 2026-09-06 the
 		// node paces its TCP toward this client at the same rung (TCP Brutal,
 		// see cmd/brutal.go), so the ceiling governs REALITY too. Push it
@@ -1691,8 +1693,12 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 			return
 		}
 		if member != live {
-			if err := s.clash.selectAutomaticProxy(ctx, member); err != nil {
+			if err := s.clash.confirmAutomaticProxy(ctx, member); err != nil {
 				log.Printf("bandwidth scheduler: select %s failed: %v", member, err)
+				return
+			}
+			if generation != s.probeGeneration.Load() || utils.ReadCeilingSetting() != setting || utils.ReadLeg() != leg {
+				s.reconcileLegSelector(ctx, member)
 				return
 			}
 			log.Printf("bandwidth profile → %s (↓%d Mbps) via %s", name, down, member)
@@ -1721,10 +1727,11 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 	// measuring, so a degrading path lowers its own ceiling instead of waiting
 	// for someone to notice. Deliberately slow in both directions and asymmetric
 	// between them — see healState.
-	retune := func() {
+	retune := func() uint64 {
 		s.stateMu.Lock()
 		h := s.state.Health()
 		linkGeneration := s.linkGeneration.Load()
+		generation := s.probeGeneration.Load()
 		// Drained every tick whether or not it is read, so the count never
 		// straddles two ticks and one short burst cannot descend a rung by
 		// itself.
@@ -1736,13 +1743,13 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 			healLinkGeneration = linkGeneration
 			heal.bad, heal.good = 0, 0
 			backoff = heal.freeze()
-			return
+			return generation
 		}
 		// No uplink, or an uplink whose first hop is dropping packets: neither
 		// is evidence about the tunnel. See healState.freeze.
 		if h == utils.HealthNoLink || h == utils.HealthLocalLink || h == utils.HealthChecking {
 			backoff = heal.freeze()
-			return
+			return generation
 		}
 		// Usable, not OK: a degraded verdict means the out-of-tunnel probe is
 		// dropping datagrams while the tunnel still carries traffic. Counting
@@ -1750,9 +1757,10 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 		// loses three in a row often enough that the clean streak never survived
 		// to fifteen.
 		backoff = heal.tick(h.Usable(), flooding, h == utils.HealthPathDead)
+		return generation
 	}
 
-	apply()
+	apply(s.probeGeneration.Load())
 
 	t := time.NewTicker(time.Minute)
 	defer t.Stop()
@@ -1773,6 +1781,7 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 				log.Printf("startup ceiling: Hysteria2 does not own the active transport; skipping")
 				continue
 			}
+			generation := s.probeGeneration.Load()
 			winner := s.tuneStartupCeiling(ctx, startupSetting, startupRung)
 			if winner == startupRung {
 				log.Printf("startup ceiling: keeping ↓%d Mbps", startupRung)
@@ -1780,9 +1789,9 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 			}
 			previous := startupRung
 			startupRung = winner
-			apply()
+			apply(generation)
 			member, err := s.clash.Selection(ProxySelectorTag)
-			if err != nil || member != BandwidthRungTag(winner) || utils.ReadCeilingSetting() != startupSetting || !s.startupTuneActive(utils.ReadLeg()) {
+			if err != nil || member != BandwidthRungTag(winner) || generation != s.probeGeneration.Load() || utils.ReadCeilingSetting() != startupSetting || !s.startupTuneActive(utils.ReadLeg()) {
 				startupRung = previous
 				continue
 			}
@@ -1791,8 +1800,11 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 				log.Printf("startup ceiling: save measured rung: %v", err)
 			}
 		case <-t.C:
-			retune()
-			apply()
+			previousHeal := heal
+			apply(retune())
+			if healLinkGeneration != s.linkGeneration.Load() {
+				heal = previousHeal
+			}
 			ticks++
 			if gov == nil {
 				continue
@@ -1831,7 +1843,7 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 			}
 			before := gov.Rate()
 			gov.sampleCycle(measure, declare)
-			apply()
+			apply(generation)
 			if gov.Rate() != before && pushedRate == gov.Rate() && unconfirmed == 0 && network != "" &&
 				network == RealityNetworkKey(ctx) {
 				if err := utils.WriteTunedRealityRate(server, network, s.realityRateMbps, gov.Rate()); err != nil {

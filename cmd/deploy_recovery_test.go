@@ -172,10 +172,10 @@ func runRepairSandbox(t *testing.T, root, script string) string {
 func TestPackageLocksWithoutFuserWaitForActualOwner(t *testing.T) {
 	root := t.TempDir()
 	lock := filepath.Join(root, "dpkg-lock")
-	script := strings.NewReplacer("/var/lib/dpkg/lock-frontend", lock, "/var/lib/dpkg/lock", lock, "/var/lib/apt/lists/lock", lock).Replace(nodeInstallFunctions) + `
+	script := strings.NewReplacer("/var/lib/dpkg/lock-frontend", lock, "/var/lib/dpkg/lock", lock, "/var/lib/apt/lists/lock", lock,
+		"mole_run sleep 3", "mole_run sleep .02").Replace(nodeInstallFunctions) + `
 command(){ if [ "$*" = '-v fuser' ]; then return 1; fi; builtin command "$@"; }
 dpkg(){ return 0; }
-sleep(){ command sleep .02; }
 mole_wait_dpkg
 `
 	harness := `import fcntl,pathlib,subprocess,sys,time
