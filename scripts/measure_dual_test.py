@@ -51,6 +51,27 @@ class MeasureTests(unittest.TestCase):
         self.assertEqual(report["new_enobufs_lines"], 0)
         self.assertAlmostEqual(report["aggregate_mbps"], (128 << 10) * 8 / report["elapsed_seconds"] / 1e6)
 
+    def test_transfer_clock_excludes_supervisor_delay(self):
+        class Opener:
+            def open(self, url, timeout):
+                response = io.BytesIO(b"x" * 65536)
+                response.status = 200
+                response.headers = {"Content-Length": "65536"}
+                return response
+
+        original_wait = measure.concurrent.futures.wait
+
+        def slow_supervisor(jobs, timeout):
+            result = original_wait(jobs, timeout=timeout)
+            time.sleep(.25)
+            return result
+
+        began = time.monotonic()
+        with mock.patch.object(measure.concurrent.futures, "wait", side_effect=slow_supervisor):
+            report = measure.run_phase("Reality", [8098], 2, 65536, 1, opener_factory=Opener)
+        self.assertTrue(report["complete"])
+        self.assertGreater(time.monotonic() - began - report["elapsed_seconds"], .20)
+
     # Quality/what: connection failures must remain explicit, never successful zeroes.
     def test_failure_is_reported(self):
         # Why: an unreachable listener is an invalid measurement, not zero capacity.
