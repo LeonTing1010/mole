@@ -24,31 +24,12 @@ const (
 	linkProbeTimeout = 1500 * time.Millisecond
 )
 
-// runLinkProbe echoes the default gateway on a timer and folds the result into
-// the local-link verdict. See utils/link.go for what the verdict is for.
-//
-// The gateway is re-read on every uplink change (the link watcher pokes this
-// through the same channel it uses for re-dials), and the window is emptied
-// when it changes: echoes to the old network say nothing about the new one.
+// runLinkProbe echoes the default gateway on the existing timer. The uplink
+// watcher invalidates the current target on a physical-link change; failures
+// also refresh the route before counting loss, covering route-only changes.
+// Healthy steady state does not require another route lookup.
 func (s *Supervisor) runLinkProbe(ctx context.Context) {
-	var gw, ifname string
-	refresh := func() {
-		g, i, err := utils.DefaultGateway()
-		if err != nil {
-			g, i = "", ""
-		}
-		if g != gw {
-			s.stateMu.Lock()
-			s.state.ResetLink()
-			s.state.LinkGateway = g
-			s.stateMu.Unlock()
-			if g != "" {
-				log.Printf("link probe: echoing gateway %s via %s", g, i)
-			}
-		}
-		gw, ifname = g, i
-	}
-	refresh()
+	target, _ := s.refreshLinkProbeTarget(linkProbeTarget{}, utils.DefaultGateway)
 	t := time.NewTicker(linkProbeEvery)
 	defer t.Stop()
 	for {
@@ -59,36 +40,31 @@ func (s *Supervisor) runLinkProbe(ctx context.Context) {
 			return
 		case <-t.C:
 		}
-		if gw == "" {
-			refresh()
-			if gw == "" {
+		if target.gateway == "" || target.generation != s.linkGeneration.Load() {
+			next, current := s.refreshLinkProbeTarget(target, utils.DefaultGateway)
+			if !current {
+				continue
+			}
+			target = next
+			if target.gateway == "" {
 				continue
 			}
 		}
-		rtt, err := echoGateway(gw, ifname, linkProbeTimeout)
-		if err != nil && !isEchoTimeout(err) {
-			// A socket-level failure (interface gone, address changed) says
-			// nothing about the hop; find out where we are now and try again
-			// next beat.
-			refresh()
-			continue
+		rtt, err := echoGateway(target.gateway, target.ifname, linkProbeTimeout)
+		if err != nil {
+			next, current := s.refreshLinkProbeTarget(target, utils.DefaultGateway)
+			if !current {
+				continue
+			}
+			changed := next != target
+			target = next
+			if changed || !isEchoTimeout(err) {
+				// A different route or socket error is not a lost echo
+				// on the current gateway.
+				continue
+			}
 		}
-		s.stateMu.Lock()
-		wasBad := s.state.LinkBad
-		s.state.RecordLink(int(rtt/time.Millisecond), err == nil)
-		nowBad := s.state.LinkBad
-		loss, med := s.state.LinkLoss(), s.state.LinkMedianMs()
-		s.noteHealthLocked()
-		_ = utils.WriteState(s.stateSnapshotLocked())
-		s.stateMu.Unlock()
-		switch {
-		case nowBad && !wasBad:
-			log.Printf("link: LOCAL LINK BAD — gateway %s lost %d/%d echoes, median %dms; this is the Wi-Fi, not the path, and every leg or ceiling decision is frozen until it clears",
-				gw, loss, utils.LinkWindow, med)
-			go s.logWiFiPHY()
-		case wasBad && !nowBad:
-			log.Printf("link: local link clean again — gateway %s lost %d/%d, median %dms", gw, loss, utils.LinkWindow, med)
-		}
+		s.recordLinkProbe(target, rtt, err == nil)
 	}
 }
 
@@ -204,15 +180,11 @@ func icmpChecksum(b []byte) uint16 {
 // -71dBm link, and on 2026-09-01 a PHY rate flapping 51<->97 Mbps. It is
 // sampled here rather than on a timer because system_profiler costs a second
 // of CPU, which is nothing once an episode and everything every five seconds.
-func (s *Supervisor) logWiFiPHY() {
+func (s *Supervisor) logWiFiPHY(generation uint64) {
 	phy := readWiFiPHY()
-	if phy == "" {
-		return
+	if s.recordLinkPHY(generation, phy) {
+		log.Printf("link: radio says %s", phy)
 	}
-	log.Printf("link: radio says %s", phy)
-	s.stateMu.Lock()
-	s.state.LinkPHY = phy
-	s.stateMu.Unlock()
 }
 
 // readWiFiPHY returns the radio's own short report, or "" when it cannot be

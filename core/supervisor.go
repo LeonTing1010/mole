@@ -94,6 +94,8 @@ type Supervisor struct {
 	// Incremented at handoff so an in-flight request on the old leg cannot
 	// add its result to the new leg's fresh window or keepalive streak.
 	probeGeneration atomic.Uint64
+	// Physical-link changes invalidate gateway evidence independently of leg switches.
+	linkGeneration atomic.Uint64
 	// lastHealth (guarded by stateMu) is the previously observed synthesized
 	// verdict, kept so flips get one durable log line — state.json is
 	// overwritten in place, so the log is the only history of transitions.
@@ -868,6 +870,7 @@ func (s *Supervisor) runLinkWatch(ctx context.Context) {
 		if now == last {
 			continue
 		}
+		s.invalidateLocalLink()
 		switch {
 		case now == "":
 			log.Printf("uplink lost (was %s) — the tunnel cannot recover until it returns; this is local, not the path", last)
