@@ -552,6 +552,7 @@ func (s *Supervisor) runProbe(ctx context.Context) {
 }
 
 func (s *Supervisor) probeOnce() {
+	generation := s.probeGeneration.Load()
 	var (
 		delay   int
 		verdict utils.ProbeVerdict
@@ -574,6 +575,9 @@ func (s *Supervisor) probeOnce() {
 	}
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
+	if generation != s.probeGeneration.Load() {
+		return
+	}
 
 	s.state.LastProbeAt = time.Now()
 	s.state.LastProbeVerdict = verdict
