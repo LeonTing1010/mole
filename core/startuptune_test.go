@@ -78,3 +78,44 @@ func TestStartupTuneRestoresOnlyAvailableRungs(t *testing.T) {
 		t.Fatalf("top rung comparison got %v", got)
 	}
 }
+
+// For identical per-rung observations, early elimination must make the same
+// decision as the original exhaustive two-pass comparison. This does not
+// assume that live network conditions are unchanged by skipped downloads.
+func TestStartupDecisionEquivalence(t *testing.T) {
+	values := []float64{0, 80, 100, 120, 150}
+	rungs := []int{600, 300, 200}
+	const combinations = 5 * 5 * 5 * 5 * 5 * 5
+	for code := range combinations {
+		var samples [3][2]float64
+		v := code
+		for i := range samples {
+			for j := range samples[i] {
+				samples[i][j] = values[v%len(values)]
+				v /= len(values)
+			}
+		}
+		want, best := rungs[0], startupTuneGain
+		if samples[0][0] > 0 && samples[0][1] > 0 {
+			for i := 1; i < len(rungs); i++ {
+				gain := min(samples[i][0]/samples[0][0], samples[i][1]/samples[0][1])
+				if gain > best {
+					want, best = rungs[i], gain
+				}
+			}
+		}
+		var counts [3]int
+		got := measureStartupCeiling(context.Background(), rungs, func(_ context.Context, rung int) (float64, error) {
+			i := slices.Index(rungs, rung)
+			speed := samples[i][counts[i]]
+			counts[i]++
+			if speed == 0 {
+				return 0, errors.New("invalid sample")
+			}
+			return speed, nil
+		})
+		if got != want {
+			t.Fatalf("samples=%v got=%d want=%d", samples, got, want)
+		}
+	}
+}
