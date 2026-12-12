@@ -53,7 +53,7 @@ func TestFreshDialFailuresEscapeFallbackBeforeDwell(t *testing.T) {
 	for i := 0; i < utils.DialBadEnter; i++ {
 		s.state.RecordDial(0, errors.New("timeout"))
 	}
-	s.considerLegFailover()
+	s.considerLegFailover(s.probeGeneration.Load())
 	if s.onFallback() || selected.Load() != RealityLegTag {
 		t.Fatalf("broken fallback retained: on=%v selected=%s", s.onFallback(), selected.Load())
 	}

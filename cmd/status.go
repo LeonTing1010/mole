@@ -114,6 +114,8 @@ func printSupervisorState() {
 				fmt.Printf("   Mode:    🟡 proxy — VPS answers fresh probes but the established tunnel is dark for %s (keepalive ×%d); the standby leg is pre-warmed\n",
 					humanize(time.Since(st.KeepaliveFailingSince)), st.KeepaliveFails)
 			}
+		case utils.HealthChecking:
+			fmt.Println("   Mode:    🟡 proxy — uplink changed; awaiting fresh tunnel delivery evidence")
 		case utils.HealthDegraded:
 			// Explicitly not an outage in either flavor — the tunnel underneath
 			// is passing traffic. Which flavor matters, though, because only one

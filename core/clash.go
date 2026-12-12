@@ -73,6 +73,29 @@ func (c *ClashClient) SelectProxy(selector, member string) error {
 	return c.selectProxy(context.Background(), selector, member)
 }
 
+// Automatic commits hold a local decision gate shared with uplink invalidation.
+// Bound only the loopback control request, not external probes or manual CLI
+// commands. A timeout is an ambiguous write, never an acknowledgement.
+const automaticSelectorTimeout = time.Second
+
+func (c *ClashClient) selectAutomaticProxy(parent context.Context, member string) error {
+	ctx, cancel := context.WithTimeout(parent, automaticSelectorTimeout)
+	defer cancel()
+	return c.selectProxy(ctx, ProxySelectorTag, member)
+}
+
+func (c *ClashClient) confirmAutomaticProxy(parent context.Context, member string) error {
+	err := c.selectAutomaticProxy(parent, member)
+	if err != nil && parent.Err() == nil {
+		ctx, cancel := context.WithTimeout(parent, automaticSelectorTimeout)
+		defer cancel()
+		if live, readErr := c.selection(ctx, ProxySelectorTag); readErr == nil && live == member {
+			return nil
+		}
+	}
+	return err
+}
+
 func (c *ClashClient) selectProxy(ctx context.Context, selector, member string) error {
 	body, _ := json.Marshal(map[string]string{"name": member})
 	u := fmt.Sprintf("%s/proxies/%s", c.base, url.PathEscape(selector))
@@ -111,7 +134,15 @@ func (c *ClashClient) Ping() error {
 // same selector out of band, so the scheduler's own record of what it last set
 // is a statement of intent, not a fact about the tunnel.
 func (c *ClashClient) Selection(selector string) (string, error) {
-	resp, err := c.http.Get(fmt.Sprintf("%s/proxies/%s", c.base, url.PathEscape(selector)))
+	return c.selection(context.Background(), selector)
+}
+
+func (c *ClashClient) selection(ctx context.Context, selector string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/proxies/%s", c.base, url.PathEscape(selector)), nil)
+	if err != nil {
+		return "", err
+	}
+	resp, err := c.http.Do(req)
 	if err != nil {
 		return "", err
 	}

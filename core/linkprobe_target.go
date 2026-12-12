@@ -15,9 +15,12 @@ type linkProbeTarget struct {
 }
 
 func (s *Supervisor) invalidateLocalLinkLocked() {
+	s.tunnelClient().CloseIdleConnections()
 	s.linkGeneration.Add(1)
 	// An in-flight tunnel or throughput probe also belongs to the old path.
 	s.probeGeneration.Add(1)
+	s.state.ResetPathEvidence()
+	_ = TakeFloodSightings()
 	s.state.ResetLink()
 	s.state.LinkGateway = ""
 	s.state.LinkLastAt = time.Time{}

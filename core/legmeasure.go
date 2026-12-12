@@ -1,6 +1,7 @@
 package core
 
 import (
+	"errors"
 	"fmt"
 	"time"
 
@@ -32,6 +33,9 @@ func measureLegs(probe func(int) (time.Duration, error), wait func() error) (hy2
 		}
 		for _, leg := range order {
 			d, perr := probe(leg.port)
+			if errors.Is(perr, errObsoleteLegDecision) {
+				return hy2, reality, perr
+			}
 			if d > leg.result.delay {
 				leg.result.delay = d
 			}
