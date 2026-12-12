@@ -101,7 +101,7 @@ func TestNetworkFixRescueKeepsEvidenceWhenCandidateDoesNotDeliver(t *testing.T) 
 			return 0, errors.New("authenticated payload not delivered")
 		}}
 	s.fallback.enter(time.Now())
-	s.rescueStuckFallback()
+	s.recoverPrimary(s.probeGeneration.Load())
 	if !s.onFallback() || selected.Load() != "proxy-bw-400" || s.state.KeepaliveFails != 9 {
 		t.Fatal("failed recovery changed route or discarded failure evidence")
 	}

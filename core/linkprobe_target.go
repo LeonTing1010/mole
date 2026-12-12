@@ -26,6 +26,8 @@ func (s *Supervisor) invalidateLocalLinkLocked() {
 }
 
 func (s *Supervisor) invalidateLocalLink() {
+	s.legDecisionMu.Lock()
+	defer s.legDecisionMu.Unlock()
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
 	s.invalidateLocalLinkLocked()
@@ -40,6 +42,8 @@ func (s *Supervisor) refreshLinkProbeTarget(previous linkProbeTarget, lookup fun
 	if err != nil || gateway == "" || ifname == "" {
 		gateway, ifname = "", ""
 	}
+	s.legDecisionMu.Lock()
+	defer s.legDecisionMu.Unlock()
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
 	if generation != s.linkGeneration.Load() {

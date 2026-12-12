@@ -6,8 +6,6 @@ import (
 	"log"
 	"net/http"
 	"time"
-
-	"github.com/LeonTing1010/mole/utils"
 )
 
 func rejectMonitorRedirect(*http.Request, []*http.Request) error {
@@ -43,15 +41,13 @@ func (s *Supervisor) fetchMonitor(client *http.Client) error {
 
 // A candidate must prove authenticated delivery before a recovery is committed.
 // The selector write happens in handoffToPrimary before evidence is discarded.
-func (s *Supervisor) recoverPrimary() {
-	if !s.hasReality || !s.onFallback() || s.linkBad() || utils.ReadLeg() != utils.LegAuto {
+func (s *Supervisor) recoverPrimary(generation uint64) {
+	if !s.hasReality || !s.legDecisionCurrent(generation, true) {
 		return
 	}
-	if err := verifyLegRecovery(func() (time.Duration, error) {
-		return s.probeLeg(BrutalKeeperPort)
-	}, s.waitLegProbe); err != nil {
+	if err := s.verifyRecoveryFor(generation); err != nil {
 		log.Printf("fallback: REALITY delivery not recovered (%v); retaining HY2 and its failure evidence", err)
 		return
 	}
-	s.handoffToPrimary("unhealthy HY2 fallback; REALITY passed three spaced authenticated delivery checks")
+	s.handoffToPrimary(generation, "unhealthy HY2 fallback; REALITY passed three spaced authenticated delivery checks")
 }
