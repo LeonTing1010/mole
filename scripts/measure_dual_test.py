@@ -52,8 +52,12 @@ class MeasureTests(unittest.TestCase):
         self.assertAlmostEqual(report["aggregate_mbps"], (128 << 10) * 8 / report["elapsed_seconds"] / 1e6)
 
     def test_transfer_clock_excludes_supervisor_delay(self):
+        waiting = threading.Event()
+
         class Opener:
             def open(self, url, timeout):
+                if not waiting.wait(2):
+                    raise RuntimeError("supervisor never entered wait")
                 response = io.BytesIO(b"x" * 65536)
                 response.status = 200
                 response.headers = {"Content-Length": "65536"}
@@ -62,6 +66,7 @@ class MeasureTests(unittest.TestCase):
         original_wait = measure.concurrent.futures.wait
 
         def slow_supervisor(jobs, timeout):
+            waiting.set()
             result = original_wait(jobs, timeout=timeout)
             time.sleep(.25)
             return result
