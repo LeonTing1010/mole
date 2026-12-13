@@ -72,39 +72,28 @@ func networkFor(addr, base string) string {
 // Verdicts: response → ProbeAlive (+real RTT); "connection refused" (kernel's
 // surfacing of ICMP port unreachable) → ProbeRefused; deadline → ProbeSilent;
 // anything preventing the probe from running → ProbeError.
+func probeInterface(addr string) (*net.Interface, error) {
+	host, _, _ := net.SplitHostPort(addr)
+	if net.ParseIP(host).IsLoopback() {
+		return nil, nil
+	}
+	return utils.DefaultPhysicalInterface()
+}
+
 func ProbeHy2UDP(addr, obfsPassword string, timeout time.Duration) (time.Duration, utils.ProbeVerdict, error) {
 	return ProbeHy2UDPContext(context.Background(), addr, obfsPassword, timeout)
 }
 
 func ProbeHy2UDPContext(ctx context.Context, addr, obfsPassword string, timeout time.Duration) (time.Duration, utils.ProbeVerdict, error) {
-	ifi, err := utils.DefaultPhysicalInterface()
+	ifi, err := probeInterface(addr)
 	if err != nil {
 		// Not ProbeError: this is the local uplink being gone, which says
 		// nothing about the VPS or the path. See utils.ProbeNoLink.
 		return 0, utils.ProbeNoLink, fmt.Errorf("no physical interface for direct probe: %w", err)
 	}
-	network := networkFor(addr, "udp")
-	optLevel := syscall.IPPROTO_IP
-	optName := ipBoundIf
-	if strings.HasSuffix(network, "6") {
-		optLevel = syscall.IPPROTO_IPV6
-		optName = ip6BoundIf
-	}
-	d := net.Dialer{
-		Timeout: timeout,
-		Control: func(network, address string, c syscall.RawConn) error {
-			var serr error
-			if cerr := c.Control(func(fd uintptr) {
-				serr = syscall.SetsockoptInt(int(fd), optLevel, optName, ifi.Index)
-			}); cerr != nil {
-				return cerr
-			}
-			return serr
-		},
-	}
-	conn, err := d.DialContext(ctx, network, addr)
+	conn, err := dialProbe(ctx, "udp", addr, ifi, timeout)
 	if err != nil {
-		return 0, utils.ProbeError, fmt.Errorf("dial via %s: %w", ifi.Name, err)
+		return 0, utils.ProbeError, fmt.Errorf("dial %s: %w", addr, err)
 	}
 	defer conn.Close()
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
@@ -212,16 +201,26 @@ func isRefused(err error) bool {
 // The connection is closed the moment it opens. No TLS, no REALITY handshake —
 // the question is whether the port answers, and a full handshake is what the
 // keepalive is for.
-func ProbeTCP(addr string, timeout time.Duration) (time.Duration, utils.ProbeVerdict, error) {
-	return ProbeTCPContext(context.Background(), addr, timeout)
+// DirectIPv6Source returns the source address selected for the node on ifi.
+// Connecting a UDP socket here performs route selection without sending data.
+func DirectIPv6Source(ctx context.Context, addr string, ifi *net.Interface) (net.IP, error) {
+	conn, err := dialProbe(ctx, "udp", addr, ifi, time.Second)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	ip := conn.LocalAddr().(*net.UDPAddr).IP
+	if ip.To4() != nil || !ip.IsGlobalUnicast() || ip.IsPrivate() {
+		return nil, fmt.Errorf("no global IPv6 source on %s", ifi.Name)
+	}
+	return ip, nil
 }
 
-func ProbeTCPContext(ctx context.Context, addr string, timeout time.Duration) (time.Duration, utils.ProbeVerdict, error) {
-	ifi, err := utils.DefaultPhysicalInterface()
-	if err != nil {
-		return 0, utils.ProbeNoLink, fmt.Errorf("no physical interface for direct probe: %w", err)
+func dialProbe(ctx context.Context, transport, addr string, ifi *net.Interface, timeout time.Duration) (net.Conn, error) {
+	network := networkFor(addr, transport)
+	if ifi == nil {
+		return (&net.Dialer{Timeout: timeout}).DialContext(ctx, network, addr)
 	}
-	network := networkFor(addr, "tcp")
 	optLevel := syscall.IPPROTO_IP
 	optName := ipBoundIf
 	if strings.HasSuffix(network, "6") {
@@ -240,18 +239,30 @@ func ProbeTCPContext(ctx context.Context, addr string, timeout time.Duration) (t
 			return serr
 		},
 	}
+	return d.DialContext(ctx, network, addr)
+}
+
+func ProbeTCP(addr string, timeout time.Duration) (time.Duration, utils.ProbeVerdict, error) {
+	return ProbeTCPContext(context.Background(), addr, timeout)
+}
+
+func ProbeTCPContext(ctx context.Context, addr string, timeout time.Duration) (time.Duration, utils.ProbeVerdict, error) {
+	ifi, err := probeInterface(addr)
+	if err != nil {
+		return 0, utils.ProbeNoLink, fmt.Errorf("no physical interface for direct probe: %w", err)
+	}
 	start := time.Now()
-	conn, err := d.DialContext(ctx, network, addr)
+	conn, err := dialProbe(ctx, "tcp", addr, ifi, timeout)
 	if err == nil {
 		conn.Close()
 		return time.Since(start), utils.ProbeAlive, nil
 	}
 	if isRefused(err) {
-		return time.Since(start), utils.ProbeRefused, fmt.Errorf("dial via %s: %w", ifi.Name, err)
+		return time.Since(start), utils.ProbeRefused, fmt.Errorf("dial %s: %w", addr, err)
 	}
 	var nerr net.Error
 	if errors.As(err, &nerr) && nerr.Timeout() {
 		return 0, utils.ProbeSilent, fmt.Errorf("no SYN-ACK within %s", timeout)
 	}
-	return 0, utils.ProbeError, fmt.Errorf("dial via %s: %w", ifi.Name, err)
+	return 0, utils.ProbeError, fmt.Errorf("dial %s: %w", addr, err)
 }

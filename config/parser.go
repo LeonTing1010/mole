@@ -353,10 +353,25 @@ func buildRuleSets(geositeCN string, hotDecls []RuleSet) []RuleSet {
 	return sets
 }
 
-// Save writes a sing-box config to disk.
-func Save(cfg *SingboxConfig, path string) error {
+// Save validates a private staged config before atomically publishing it.
+func Save(cfg *SingboxConfig, path string, check func(string) error) error {
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), ".sing-box-*.json")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, err = f.Write(data)
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	if err := check(f.Name()); err != nil {
 		return err
 	}
 	if cfg.Experimental != nil && cfg.Experimental.CacheFile != nil {
@@ -377,7 +392,7 @@ func Save(cfg *SingboxConfig, path string) error {
 			}
 		}
 	}
-	return os.WriteFile(path, data, 0644)
+	return os.Rename(f.Name(), path)
 }
 
 // buildProxyOutbounds returns the proxy outbound(s) for the route to target.
