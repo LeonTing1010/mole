@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -12,6 +13,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
+	"syscall"
 	"time"
 
 	"github.com/LeonTing1010/mole/config"
@@ -36,6 +39,20 @@ type verificationPath struct {
 }
 
 func newProtocolProbe(parent context.Context, srv Server) (*protocolProbe, error) {
+	// The helper binds its own ports after we release the reservations.
+	// Retry a collision in that hand-off with a fresh set of ports.
+	var err error
+	for range 3 {
+		var probe *protocolProbe
+		probe, err = startProtocolProbe(parent, srv)
+		if !errors.Is(err, syscall.EADDRINUSE) || parent.Err() != nil {
+			return probe, err
+		}
+	}
+	return nil, err
+}
+
+func startProtocolProbe(parent context.Context, srv Server) (*protocolProbe, error) {
 	bin, err := exec.LookPath("sing-box")
 	if err != nil {
 		return nil, fmt.Errorf("protocol verification requires sing-box: %w", err)
@@ -132,9 +149,19 @@ func newProtocolProbe(parent context.Context, srv Server) (*protocolProbe, error
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
-	case <-p.done:
+	case err := <-p.done:
 		p.cmd = nil
-		return nil, fmt.Errorf("verification engine exited before probing")
+		log, readErr := os.Open(filepath.Join(dir, "engine.log"))
+		if readErr != nil {
+			return nil, fmt.Errorf("verification engine exited before probing: %v", err)
+		}
+		defer log.Close()
+		data, _ := io.ReadAll(io.LimitReader(log, 4096))
+		detail := strings.TrimSpace(string(data))
+		if strings.Contains(detail, syscall.EADDRINUSE.Error()) {
+			return nil, fmt.Errorf("verification listener: %w", syscall.EADDRINUSE)
+		}
+		return nil, fmt.Errorf("verification engine exited before probing (%v): %s", err, detail)
 	case <-time.After(200 * time.Millisecond):
 	}
 	ok = true
