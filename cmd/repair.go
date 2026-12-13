@@ -88,6 +88,22 @@ func runRepair(cmd *cobra.Command, args []string) error {
 	return repairNode(ctx, srv, os.Stdout)
 }
 
+// repairSSHHost picks the address SSH should connect to. Probes both
+// families on port 22; prefers whichever answers, and falls back to IPv4
+// when both do (the historical default).
+func repairSSHHost(ctx context.Context, srv *Server) string {
+	probe, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	h, _, _ := reachableHostOf(probe, srv.IP, srv.IPv6, 22, 1*time.Second)
+	if h == "" {
+		if srv.IP != "" {
+			return srv.IP
+		}
+		return srv.IPv6
+	}
+	return h
+}
+
 // repairNode opens a temporary SSH path, waits for boot installation, repairs
 // the failed requested protocols, and verifies both legs. It is shared by `mole server
 // repair` and the deploy-time auto-repair fallback, so a deploy that ends with
@@ -116,6 +132,9 @@ func repairNode(parent context.Context, srv *Server, w io.Writer) error {
 		return err
 	}
 
+	if srv.IP == "" && srv.IPv6 == "" {
+		return fmt.Errorf("repair requires an SSH address for %s", srv.Name)
+	}
 	keyPath, err := localSSHKeyPath()
 	if err != nil {
 		return err
@@ -124,8 +143,9 @@ func repairNode(parent context.Context, srv *Server, w io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("no physical uplink to reach the node from: %w", err)
 	}
+	sshAddr := repairSSHHost(ctx, srv)
 
-	fmt.Fprintf(w, "🔧 Repairing %s (%s)\n", srv.Name, srv.IP)
+	fmt.Fprintf(w, "🔧 Repairing %s (via %s)\n", srv.Name, sshAddr)
 	myIP, err := directPublicIP(ctx)
 	if err != nil {
 		return fmt.Errorf("could not learn this machine's public address (needed for the firewall rule): %w", err)
@@ -153,12 +173,12 @@ func repairNode(parent context.Context, srv *Server, w io.Writer) error {
 			fmt.Fprintln(w, "   closed tcp/22 again")
 		}
 	}()
-	if err := utils.AllowDirectHostContext(ctx, srv.IP); err != nil {
+	if err := utils.AllowDirectHostContext(ctx, sshAddr); err != nil {
 		return err
 	}
 
 	ssh := func(script string) (string, error) {
-		return sshRun(ctx, keyPath, ifi.Name, srv.IP, script, 11*time.Minute)
+		return sshRun(ctx, keyPath, ifi.Name, sshAddr, script, 11*time.Minute)
 	}
 	fmt.Fprint(w, "   waiting for SSH")
 	var lastErr error

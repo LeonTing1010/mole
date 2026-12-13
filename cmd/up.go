@@ -175,12 +175,40 @@ func runParent() error {
 		return err
 	}
 
-	uri := srv.URI()
+	// Probe both families so the tunnel outbound uses whichever address
+	// path actually works. IPv4 silent with IPv6 healthy is a real carrier
+	// failure mode on some Vultr POPs — without this probe we'd pin IPv4
+	// and end up with a tunnel whose server field points at a dead path.
+	probeCtx, probeCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	reachable, v4RTT, v6RTT := reachableHostOf(probeCtx, srv.IP, srv.IPv6, srv.Port, 800*time.Millisecond)
+	probeCancel()
+	fmt.Printf("🌐 reachable address for port %d: %s", srv.Port, reachable)
+	switch {
+	case reachable == srv.IPv6 && reachable != "":
+		fmt.Printf("  (v4 %s rtt=%v, v6 rtt=%v — picked v6)\n", srv.IP, v4RTT.Truncate(time.Millisecond), v6RTT.Truncate(time.Millisecond))
+	case reachable != srv.IP && reachable != "":
+		fmt.Printf("  (preferred IPv4 %s was silent, falling back — v4 rtt=%v, v6 rtt=%v)\n", srv.IP, v4RTT.Truncate(time.Millisecond), v6RTT.Truncate(time.Millisecond))
+	default:
+		fmt.Printf("  (v4 rtt=%v, v6 rtt=%v)\n", v4RTT.Truncate(time.Millisecond), v6RTT.Truncate(time.Millisecond))
+	}
+	// Assemble URIs using the reachable host. Don't mutate srv — the
+	// kill-switch still needs both IP/IPv6 for its PF rules.
+	hostFor := func() string {
+		h := reachable
+		if h == "" {
+			h = srv.IP
+		}
+		if h == "" {
+			h = srv.IPv6
+		}
+		return h
+	}()
+	uri := srv.URIForHost(hostFor)
 	fmt.Printf("🔗 URI: %s\n", maskURI(uri))
 	// The co-hosted REALITY leg, when this node runs one. It becomes a second
 	// member of the same proxy selector, so the supervisor can move traffic off
 	// UDP without restarting sing-box. Empty on a single-leg node.
-	standby := srv.StandbyURI()
+	standby := srv.StandbyURIForHost(hostFor)
 	if standby != "" {
 		fmt.Println("🎭 Standby leg: VLESS+REALITY over TCP/443 (auto-failover armed)")
 	}
@@ -344,13 +372,35 @@ func runDaemon() error {
 	// the same pattern as ssh keys and kubeconfig; persistence is the
 	// default and matches how users expect a long-term credential to work.
 
-	// Probe address must use the same host mole actually connects to, which
-	// IPv4 preferred but falls back to IPv6 when the node is v6-only.
-	probeHost := serverHost(*srv)
+	// Probe both families before arming the kill switch / starting sing-box,
+	// so supervisor probeAddr / RealityAddr follow whichever path actually
+	// works. We do this here (runDaemon, before sing-box starts) rather than
+	// in runParent because runParent runs before sudo and its result would be
+	// lost across the re-exec boundary anyway. By this point sing-box is not
+	// up yet, so the default kernel route has no tunnel hairpin to fight.
+	reachable := serverHost(*srv) // default; will be overridden if v6 probes
+	if srv.IP != "" && srv.IPv6 != "" {
+		probeCtx, probeCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		picked, _, _ := reachableHostOf(probeCtx, srv.IP, srv.IPv6, srv.Port, 800*time.Millisecond)
+		probeCancel()
+		if picked != "" {
+			reachable = picked
+		}
+	}
+
+	// Probe address must use the reachable host above, not the static
+	// serverHost() IPv4-first default. The supervisor's UDP hy2 probe and
+	// TCP REALITY probe both run outside the tunnel — if we pin an address
+	// family that the carrier just dropped, every probe will timeout and
+	// the health verdict flips to dark even though the tunnel itself is
+	// carrying traffic over the sibling family just fine.
+	probeHost := reachable
 	if strings.Contains(probeHost, ":") && !strings.HasPrefix(probeHost, "[") {
 		probeHost = "[" + probeHost + "]"
 	}
 	probeAddr := fmt.Sprintf("%s:%d", probeHost, srv.Port)
+
+	realityAddr := realityAddrFor(*srv, reachable)
 
 	realityStart := srv.RealityDownMbps
 	if srv.RealityRateAuto && realityStart > 0 && srv.StandbyURI() != "" {
@@ -388,7 +438,13 @@ func runDaemon() error {
 		VerifyLegEgress: srv.StandbyURI() != "",
 		// For the out-of-tunnel TCP probe that separates "the node refuses the
 		// port" from "the path drops it" when the leg is being re-tested.
-		RealityAddr: srv.realityAddr(),
+		RealityAddr: realityAddr,
+		// Server IP / IPv6 / port — enables runtime path watch that re-probes
+		// both address families every 15 min and flips the tunnel if the
+		// currently-active family has gone dark. Empty = single-stack node.
+		ServerIP:   srv.IP,
+		ServerIPv6: srv.IPv6,
+		ServerPort: srv.Port,
 		// Idle-destroy. Off unless asked for; when on, the watcher deletes this
 		// server once nothing has gone abroad for the configured window and then
 		// stops the daemon, so the deferred DNS restore and kill-switch unload
@@ -622,8 +678,13 @@ func preflightPacing(ctx context.Context, srv *Server, rate int) {
 
 	// A freshly deployed node installs the optional module asynchronously and
 	// can take a minute to build it; waiting here is what stops that minute
-	// from pinning the entire session to bbr.
-	deadline := time.Now().Add(65 * time.Second)
+	// from pinning the entire session to bbr. We cap the wait at 15s because
+	// supervisor retries the push on its own schedule (minutes, not an hour)
+	// and we'd rather hand off to it than hold up the engine. The throwaway
+	// engine and its /rate forwarder are garbage-collected below the same
+	// deferred Kill even if we bail early.
+	const preflightMaxWait = 15 * time.Second
+	deadline := time.Now().Add(preflightMaxWait)
 	warned := false
 	for {
 		res, err := core.PushBrutalRateViaWithGain(port, rate, gain, 5000)
@@ -632,7 +693,7 @@ func preflightPacing(ctx context.Context, srv *Server, rate int) {
 			if err != nil {
 				detail = err.Error()
 			}
-			log.Printf("brutal preflight: %s; waiting up to 65s for the optional module", detail)
+			log.Printf("brutal preflight: %s; waiting up to %s for keeper to come up", detail, preflightMaxWait)
 			warned = true
 		}
 		if err == nil && res.Rate != rate {

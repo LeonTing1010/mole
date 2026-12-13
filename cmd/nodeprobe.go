@@ -52,15 +52,28 @@ func newProtocolProbe(parent context.Context, srv Server) (*protocolProbe, error
 			p.Close()
 		}
 	}()
+	// Pick the reachable address family up front so sing-box outbound URIs
+	// point at a path that actually works. linkHost() hard-prefers IPv4, which
+	// is exactly wrong when the carrier has dark-poisoned that family on this
+	// POP while IPv6 still answers — the Probe method already handles this
+	// for the protocol-layer dial, but sing-box was still being fed a URI
+	// built on the dead address.
+	probeCtx, probeCancel := context.WithTimeout(ctx, 2*time.Second)
+	host, _, _ := reachableHostOf(probeCtx, srv.IP, srv.IPv6, srv.Port, nodeProbeTimeout)
+	probeCancel()
+	if host == "" {
+		host = serverHost(srv) // static fallback if both are empty
+	}
+
 	var inbounds, outbounds, rules []any
 	h, r := wantsLegs(srv)
 	for _, leg := range []string{"hy2", "reality"} {
 		if (leg == "hy2" && !h) || (leg == "reality" && !r) {
 			continue
 		}
-		uri := srv.URI()
+		uri := srv.URIForHost(host)
 		if leg == "reality" && !srv.isReality() {
-			uri = srv.StandbyURI()
+			uri = srv.StandbyURIForHost(host)
 		}
 		out, err := config.ParseOutbound(uri)
 		if err != nil {
@@ -139,13 +152,21 @@ func (p *protocolProbe) Close() {
 func (p *protocolProbe) Probe(parent context.Context, leg string) legReport {
 	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
-	addr := net.JoinHostPort(serverHost(p.server), strconv.Itoa(int(p.server.Port)))
+	// Prefer whichever address family is actually reachable for TCP/443, so
+	// we don't probe the IPv4 of a node whose IPv4 path is dark but whose
+	// IPv6 path is still perfectly healthy. The reachability probe itself is
+	// bound to the physical interface to avoid hairpinning through the tunnel.
+	host, _, _ := reachableHostOf(ctx, p.server.IP, p.server.IPv6, p.server.Port, nodeProbeTimeout)
+	if host == "" {
+		host = serverHost(p.server) // static fallback if both are empty
+	}
+	addr := net.JoinHostPort(host, strconv.Itoa(int(p.server.Port)))
 	var v utils.ProbeVerdict
 	var err error
 	if leg == "hy2" {
 		_, v, err = core.ProbeHy2UDPContext(ctx, addr, p.server.ObfsPassword, nodeProbeTimeout)
 	} else {
-		_, v, err = core.ProbeTCPContext(ctx, p.server.realityAddr(), nodeProbeTimeout)
+		_, v, err = core.ProbeTCPContext(ctx, realityAddrFor(p.server, host), nodeProbeTimeout)
 	}
 	if v != utils.ProbeAlive {
 		return legReport{Verdict: v, Err: err, Detail: describeProbeError(err)}

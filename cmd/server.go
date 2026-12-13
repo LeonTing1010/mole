@@ -269,8 +269,12 @@ func (s *Server) linkHost() string {
 // URI returns the hy2:// URI sing-box consumes. Obfs params are appended only
 // when set; the bandwidth ceiling is always emitted, defaults included, so the
 // parser never has to invent one of its own.
-func (s *Server) URI() string {
-	host := s.linkHost()
+func (s *Server) URI() string { return s.URIForHost(s.linkHost()) }
+
+// URIForHost renders the hy2:// URI for an explicit host — used by callers
+// that have already probed and picked the reachable address family.
+func (s *Server) URIForHost(explicitHost string) string {
+	host := bracketHost(explicitHost)
 	if s.isReality() {
 		return s.realityURI(host)
 	}
@@ -327,6 +331,14 @@ func (s *Server) URI() string {
 	return fmt.Sprintf("hy2://%s@%s:%d?%s#%s", s.Password, host, s.Port, q, s.Name)
 }
 
+// bracketHost brackets bare IPv6 addresses for URI authority syntax.
+func bracketHost(host string) string {
+	if strings.Contains(host, ":") && !strings.HasPrefix(host, "[") {
+		return "[" + host + "]"
+	}
+	return host
+}
+
 // realityURI renders the standard vless:// link for a REALITY node.
 //
 // The parameter names are the ones every VLESS client already speaks — pbk,
@@ -349,11 +361,14 @@ func (s *Server) hasStandbyLeg() bool {
 // StandbyURI renders the vless:// link for the co-hosted REALITY leg, or "" when
 // this node has none. It is what config.BuildWithStandby turns into the second
 // member of the proxy selector.
-func (s *Server) StandbyURI() string {
+func (s *Server) StandbyURI() string { return s.StandbyURIForHost(s.linkHost()) }
+
+// StandbyURIForHost renders the vless:// standby link for an explicit host.
+func (s *Server) StandbyURIForHost(explicitHost string) string {
 	if !s.hasStandbyLeg() {
 		return ""
 	}
-	return s.realityURI(s.linkHost())
+	return s.realityURI(bracketHost(explicitHost))
 }
 
 // realityAddr is the REALITY leg's ip:port, or "" when the node has none.
@@ -364,6 +379,15 @@ func (s *Server) realityAddr() string {
 	host := s.IP
 	if host == "" {
 		host = s.IPv6
+	}
+	return realityAddrFor(*s, host)
+}
+
+// realityAddrFor formats the REALITY leg addr with an explicit host — used
+// by callers that have already picked the reachable family via reachableHostOf.
+func realityAddrFor(s Server, host string) string {
+	if !s.hasStandbyLeg() && !s.isReality() {
+		return ""
 	}
 	if host == "" {
 		return ""
@@ -1666,6 +1690,33 @@ func serverHost(s Server) string {
 		return s.IP
 	}
 	return s.IPv6
+}
+
+// reachableHostOf probes hostIPv4 and hostIPv6 in parallel and returns the
+// best TCP path to port within timeout, plus the RTT of each successful probe.
+// A context-aware caller uses this instead of the static IPv4-preferred
+// helpers so a node whose IPv4 has been blocked but whose IPv6 still works
+// is still reachable. When both families answer, the one with the shorter
+// SYN→SYN-ACK RTT wins — the IPv4 preference used to be hardcoded, but
+// experience on Vultr shows carriers can silently throttle IPv4 on a POP
+// while IPv6 stays crystal-clear, and 1ms of RTT saved on a 1ms probe still
+// beats a path that was intermittently timing out last week. A hard 2× RTT
+// guard prevents flips whenever the two are within 2× of each other — IPv4
+// keeps its original preference inside the guard zone since stability beats
+// a fractional RTT win on a single sample.
+//
+// If only one address is non-empty it is returned directly without probing.
+// If neither answers, hostIPv4 is returned — failing closed on the address
+// we most expect to work surfaces path problems instead of silently falling
+// back to a path that might also be broken in ways we haven't measured.
+func reachableHostOf(ctx context.Context, hostIPv4, hostIPv6 string, port uint16, timeout time.Duration) (host string, v4RTT, v6RTT time.Duration) {
+	return core.ReachableHostOf(ctx, hostIPv4, hostIPv6, port, timeout)
+}
+
+// reachableHost is the per-Server convenience wrapper around reachableHostOf.
+func (s *Server) reachableHost(ctx context.Context, port uint16) string {
+	h, _, _ := reachableHostOf(ctx, s.IP, s.IPv6, port, 800*time.Millisecond)
+	return h
 }
 
 // serverFromURI is the inverse of Server.URI(): it parses a hysteria2
