@@ -353,8 +353,13 @@ func buildRuleSets(geositeCN string, hotDecls []RuleSet) []RuleSet {
 	return sets
 }
 
-// Save validates a private staged config before atomically publishing it.
-func Save(cfg *SingboxConfig, path string, check func(string) error) error {
+// Save atomically publishes a private sing-box config.
+func Save(cfg *SingboxConfig, path string) error {
+	return SaveChecked(cfg, path, nil)
+}
+
+// SaveChecked runs check on the staged config before publishing it.
+func SaveChecked(cfg *SingboxConfig, path string, check func(string) error) error {
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return err
@@ -371,8 +376,10 @@ func Save(cfg *SingboxConfig, path string, check func(string) error) error {
 	if err != nil {
 		return err
 	}
-	if err := check(f.Name()); err != nil {
-		return err
+	if check != nil {
+		if err := check(f.Name()); err != nil {
+			return err
+		}
 	}
 	if cfg.Experimental != nil && cfg.Experimental.CacheFile != nil {
 		cache := cfg.Experimental.CacheFile

@@ -239,7 +239,7 @@ func saveStartupConfig(paths startupPaths, path string, check func(string) error
 	if err := config.Validate(cfg); err != nil {
 		return fmt.Errorf("config validation failed: %w", err)
 	}
-	return config.Save(cfg, path, check)
+	return config.SaveChecked(cfg, path, check)
 }
 
 // runDaemon is the detached child: it takes over DNS, starts sing-box, and
