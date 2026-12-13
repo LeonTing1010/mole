@@ -30,10 +30,11 @@ const (
 
 // legReport is what one leg looked like at the end of the wait.
 type legReport struct {
-	Verdict utils.ProbeVerdict `json:"verdict"`
-	RTT     time.Duration      `json:"rtt_ns"`
-	Err     error              `json:"-"`
-	Detail  string             `json:"detail,omitempty"`
+	Verdict    utils.ProbeVerdict `json:"verdict"`
+	RTT        time.Duration      `json:"rtt_ns"`
+	Err        error              `json:"-"`
+	tuningPort int
+	Detail     string `json:"detail,omitempty"`
 }
 
 func (r legReport) ok() bool { return r.Verdict == utils.ProbeAlive }
@@ -125,6 +126,7 @@ func verifyNodeWith(ctx context.Context, srv Server, opts nodeVerifyOptions) (no
 			update()
 			return result, fmt.Errorf("node %s: %s: %w", srv.Name, result.Status, ctx.Err())
 		}
+		round := result
 		replies := make(chan probeResult, 2)
 		pending := 0
 		for _, leg := range []string{"hy2", "reality"} {
@@ -146,15 +148,20 @@ func verifyNodeWith(ctx context.Context, srv Server, opts nodeVerifyOptions) (no
 				old := result.HY2
 				if reply.leg == "reality" {
 					old = result.Reality
-					result.Reality = reply.report
+					round.Reality = reply.report
 				} else {
-					result.HY2 = reply.report
+					round.HY2 = reply.report
 				}
 				if old.Verdict != reply.report.Verdict {
 					fmt.Fprintf(opts.Writer, "   %s: %s\n", reply.leg, describeLeg(reply.report))
 				}
 			}
 		}
+		if err := ctx.Err(); err != nil {
+			update()
+			return result, err
+		}
+		result = round
 		update()
 		if result.Status == "ready" {
 			fmt.Fprintf(opts.Writer, "✅ All requested protocols answered and delivered real HTTPS traffic in %s.\n", time.Since(started).Round(time.Second))
@@ -190,8 +197,10 @@ func verifyNodeWith(ctx context.Context, srv Server, opts nodeVerifyOptions) (no
 
 func verifyNode(ctx context.Context, srv Server, w io.Writer) (nodeVerification, error) {
 	empty := nodeVerification{Status: "unverified", CheckedAt: time.Now().UTC().Format(time.RFC3339)}
-	if err := utils.AllowDirectHostContext(ctx, serverHost(srv)); err != nil {
-		return empty, fmt.Errorf("direct probe exemption unavailable: %w", err)
+	for _, host := range srv.hosts() {
+		if err := utils.AllowDirectHostContext(ctx, host); err != nil {
+			return empty, fmt.Errorf("direct probe exemption unavailable: %w", err)
+		}
 	}
 	helper, err := newProtocolProbe(ctx, srv)
 	if err != nil {
@@ -199,7 +208,7 @@ func verifyNode(ctx context.Context, srv Server, w io.Writer) (nodeVerification,
 	}
 	defer helper.Close()
 	result, verifyErr := verifyNodeWith(ctx, srv, nodeVerifyOptions{Writer: w, Probe: helper.Probe})
-	tuning := helper.Tuning(ctx)
+	tuning := helper.Tuning(ctx, result.Reality.tuningPort)
 	result.Tuning = &tuning
 	if w != nil && tuning.Status != "unobserved" {
 		switch tuning.Status {

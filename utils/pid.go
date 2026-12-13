@@ -135,7 +135,5 @@ func CheckAlreadyRunning() error {
 	if IsRunning(pid) {
 		return fmt.Errorf("mole already running (pid=%d). Use 'mole down' to stop it first", pid)
 	}
-	// Stale (process gone, or pid reused by something that isn't mole).
-	RemovePID()
 	return nil
 }

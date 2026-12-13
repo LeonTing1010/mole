@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/LeonTing1010/mole/core"
 	"github.com/LeonTing1010/mole/utils"
 )
 
@@ -88,22 +90,6 @@ func runRepair(cmd *cobra.Command, args []string) error {
 	return repairNode(ctx, srv, os.Stdout)
 }
 
-// repairSSHHost picks the address SSH should connect to. Probes both
-// families on port 22; prefers whichever answers, and falls back to IPv4
-// when both do (the historical default).
-func repairSSHHost(ctx context.Context, srv *Server) string {
-	probe, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	h, _, _ := reachableHostOf(probe, srv.IP, srv.IPv6, 22, 1*time.Second)
-	if h == "" {
-		if srv.IP != "" {
-			return srv.IP
-		}
-		return srv.IPv6
-	}
-	return h
-}
-
 // repairNode opens a temporary SSH path, waits for boot installation, repairs
 // the failed requested protocols, and verifies both legs. It is shared by `mole server
 // repair` and the deploy-time auto-repair fallback, so a deploy that ends with
@@ -143,47 +129,50 @@ func repairNode(parent context.Context, srv *Server, w io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("no physical uplink to reach the node from: %w", err)
 	}
-	sshAddr := repairSSHHost(ctx, srv)
-
-	fmt.Fprintf(w, "🔧 Repairing %s (via %s)\n", srv.Name, sshAddr)
-	myIP, err := directPublicIP(ctx)
-	if err != nil {
-		return fmt.Errorf("could not learn this machine's public address (needed for the firewall rule): %w", err)
-	}
 	groupID, err := ensureFirewallGroupContext(ctx)
 	if err != nil {
 		return fmt.Errorf("firewall group: %w", err)
 	}
-	ruleID, owned, err := addFirewallRule(ctx, groupID, "tcp", "22", myIP, "mole repair (temporary)")
-	if err != nil {
-		return fmt.Errorf("open tcp/22 for %s: %w", myIP, err)
-	}
-	if owned {
-		fmt.Fprintf(w, "   opened tcp/22 for %s (rule %d) — closed again when this finishes\n", myIP, ruleID)
-	} else {
-		fmt.Fprintln(w, "   using existing tcp/22 access; leaving its rule unchanged")
-	}
-	defer func() {
-		if !owned {
-			return
+	var hosts []string
+	var lastErr error
+	for _, host := range srv.hosts() {
+		ip, err := repairSourceIP(ctx, host, ifi)
+		if err != nil {
+			lastErr = err
+			continue
 		}
-		if derr := deleteFirewallRule(groupID, ruleID); derr != nil {
-			fmt.Fprintf(w, "⚠️  could not close tcp/22 (rule %d): %v — delete it in the Vultr console\n", ruleID, derr)
-		} else {
-			fmt.Fprintln(w, "   closed tcp/22 again")
+		ruleID, owned, err := addFirewallRule(ctx, groupID, "tcp", "22", ip, "mole repair (temporary)")
+		if err != nil {
+			lastErr = err
+			continue
 		}
-	}()
-	if err := utils.AllowDirectHostContext(ctx, sshAddr); err != nil {
-		return err
+		if owned {
+			fmt.Fprintf(w, "   opened tcp/22 (rule %d) — closed again when this finishes\n", ruleID)
+			defer func() {
+				if err := deleteFirewallRule(groupID, ruleID); err != nil {
+					fmt.Fprintf(w, "⚠️  could not close tcp/22 (rule %d): %v\n", ruleID, err)
+				}
+			}()
+		}
+		if err := utils.AllowDirectHostContext(ctx, host); err != nil {
+			lastErr = err
+			continue
+		}
+		hosts = append(hosts, host)
+	}
+	if len(hosts) == 0 {
+		return fmt.Errorf("prepare SSH paths: %w", lastErr)
 	}
 
-	ssh := func(script string) (string, error) {
-		return sshRun(ctx, keyPath, ifi.Name, sshAddr, script, 11*time.Minute)
-	}
 	fmt.Fprint(w, "   waiting for SSH")
-	var lastErr error
+	var sshAddr string
 	for i := 0; i < 24; i++ {
-		if _, lastErr = ssh("true"); lastErr == nil {
+		picked, ok := firstReachable(ctx, hosts, func(ctx context.Context, host string) bool {
+			_, err := sshRun(ctx, keyPath, ifi.Name, host, "true", 9*time.Second)
+			return err == nil
+		})
+		if ok {
+			sshAddr = picked
 			break
 		}
 		fmt.Fprint(w, ".")
@@ -194,8 +183,12 @@ func repairNode(parent context.Context, srv *Server, w io.Writer) error {
 		}
 	}
 	fmt.Fprintln(w)
-	if lastErr != nil {
-		return fmt.Errorf("SSH never connected: %v (the rule can take a minute or two to propagate; try again)", lastErr)
+	if sshAddr == "" {
+		return fmt.Errorf("SSH never connected on any prepared address for %s", srv.Name)
+	}
+	fmt.Fprintf(w, "🔧 Repairing %s (via %s)\n", srv.Name, sshAddr)
+	ssh := func(script string) (string, error) {
+		return sshRun(ctx, keyPath, ifi.Name, sshAddr, script, 11*time.Minute)
 	}
 
 	fmt.Fprintln(w, "   waiting for first boot to finish, then repairing failed protocols...")
@@ -288,10 +281,7 @@ mole_run systemctl is-active --quiet hysteria-server
 			return plan, err
 		}
 		plan.reality = id
-		port := int(srv.RealityPort)
-		if port == 0 {
-			port = int(srv.Port)
-		}
+		port := int(srv.realityPort())
 		plan.script += `
 mole_install_singbox
 if ! test -s /etc/sing-box/config.json; then
@@ -355,6 +345,17 @@ func localSSHKeyPath() (string, error) {
 	return "", fmt.Errorf("no SSH key pair in ~/.ssh (the node accepts the key that was installed at deploy)")
 }
 
+func repairSourceIP(ctx context.Context, host string, ifi *net.Interface) (string, error) {
+	if strings.Contains(host, ":") {
+		ip, err := core.DirectIPv6Source(ctx, net.JoinHostPort(host, "22"), ifi)
+		if err != nil {
+			return "", err
+		}
+		return ip.String(), nil
+	}
+	return directPublicIP(ctx)
+}
+
 // directPublicIP asks a domestic echo service, over the physical interface,
 // what address this machine appears from. Domestic on purpose: the kill switch
 // fails foreign egress closed on that interface, and a fake-IP answer from
@@ -388,10 +389,14 @@ func directPublicIP(ctx context.Context) (string, error) {
 
 // addFirewallRule adds one inbound accept rule to the group and returns its id.
 // If the rule already exists (same protocol+port+subnet), it returns the existing id instead of failing.
-func addFirewallRule(ctx context.Context, groupID, protocol, port, ipv4, notes string) (int, bool, error) {
+func addFirewallRule(ctx context.Context, groupID, protocol, port, ip, notes string) (int, bool, error) {
+	family, bits := "v4", 32
+	if strings.Contains(ip, ":") {
+		family, bits = "v6", 128
+	}
 	body := map[string]any{
-		"ip_type": "v4", "protocol": protocol, "port": port,
-		"subnet": ipv4, "subnet_size": 32, "notes": notes,
+		"ip_type": family, "protocol": protocol, "port": port,
+		"subnet": ip, "subnet_size": bits, "notes": notes,
 	}
 	resp, err := serverAPIContext(ctx, 30*time.Second, "POST", "/firewalls/"+groupID+"/rules", body)
 	if err != nil {
@@ -399,7 +404,7 @@ func addFirewallRule(ctx context.Context, groupID, protocol, port, ipv4, notes s
 		// In that case, find the existing rule id and return it so the rest of
 		// repair can proceed without claiming ownership or deleting that rule.
 		if strings.Contains(err.Error(), "already defined") {
-			id, err := findExistingFirewallRule(ctx, groupID, protocol, port, ipv4)
+			id, err := findExistingFirewallRule(ctx, groupID, protocol, port, ip)
 			return id, false, err
 		}
 		return 0, false, err
@@ -417,7 +422,7 @@ func addFirewallRule(ctx context.Context, groupID, protocol, port, ipv4, notes s
 
 // findExistingFirewallRule GETs all rules on the group and returns the id of the
 // first inbound accept rule matching protocol+port+subnet, or 0 if none matches.
-func findExistingFirewallRule(ctx context.Context, groupID, protocol, port, ipv4 string) (int, error) {
+func findExistingFirewallRule(ctx context.Context, groupID, protocol, port, ip string) (int, error) {
 	resp, err := serverAPIContext(ctx, 30*time.Second, "GET", "/firewalls/"+groupID+"/rules?per_page=100", nil)
 	if err != nil {
 		return 0, err
@@ -435,7 +440,7 @@ func findExistingFirewallRule(ctx context.Context, groupID, protocol, port, ipv4
 		return 0, fmt.Errorf("unexpected GET reply: %s", strings.TrimSpace(string(resp)))
 	}
 	for _, r := range parsed.Rules {
-		if r.Action == "accept" && r.Protocol == protocol && r.Port == port && r.Subnet == ipv4 {
+		if r.Action == "accept" && r.Protocol == protocol && r.Port == port && net.ParseIP(r.Subnet).Equal(net.ParseIP(ip)) {
 			return r.ID, nil
 		}
 	}

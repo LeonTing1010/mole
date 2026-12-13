@@ -256,14 +256,7 @@ func (s Server) deployStatus() string {
 // linkHost is the address a share link carries: IPv4 when the node has one,
 // IPv6 otherwise, bracketed the way a URL's authority requires.
 func (s *Server) linkHost() string {
-	host := s.IP
-	if host == "" {
-		host = s.IPv6
-	}
-	if strings.Contains(host, ":") && !strings.HasPrefix(host, "[") {
-		host = "[" + host + "]"
-	}
-	return host
+	return bracketHost(serverHost(*s))
 }
 
 // URI returns the hy2:// URI sing-box consumes. Obfs params are appended only
@@ -371,42 +364,15 @@ func (s *Server) StandbyURIForHost(explicitHost string) string {
 	return s.realityURI(bracketHost(explicitHost))
 }
 
-// realityAddr is the REALITY leg's ip:port, or "" when the node has none.
-func (s *Server) realityAddr() string {
-	if !s.hasStandbyLeg() && !s.isReality() {
-		return ""
+func (s *Server) realityPort() uint16 {
+	if s.RealityPort != 0 {
+		return s.RealityPort
 	}
-	host := s.IP
-	if host == "" {
-		host = s.IPv6
-	}
-	return realityAddrFor(*s, host)
-}
-
-// realityAddrFor formats the REALITY leg addr with an explicit host — used
-// by callers that have already picked the reachable family via reachableHostOf.
-func realityAddrFor(s Server, host string) string {
-	if !s.hasStandbyLeg() && !s.isReality() {
-		return ""
-	}
-	if host == "" {
-		return ""
-	}
-	port := s.RealityPort
-	if port == 0 {
-		port = s.Port
-	}
-	if strings.Contains(host, ":") && !strings.HasPrefix(host, "[") {
-		host = "[" + host + "]"
-	}
-	return fmt.Sprintf("%s:%d", host, port)
+	return s.Port
 }
 
 func (s *Server) realityURI(host string) string {
-	port := s.RealityPort
-	if port == 0 {
-		port = s.Port
-	}
+	port := s.realityPort()
 	dest := s.RealityDest
 	if dest == "" {
 		dest = defaultRealityDest
@@ -1690,33 +1656,6 @@ func serverHost(s Server) string {
 		return s.IP
 	}
 	return s.IPv6
-}
-
-// reachableHostOf probes hostIPv4 and hostIPv6 in parallel and returns the
-// best TCP path to port within timeout, plus the RTT of each successful probe.
-// A context-aware caller uses this instead of the static IPv4-preferred
-// helpers so a node whose IPv4 has been blocked but whose IPv6 still works
-// is still reachable. When both families answer, the one with the shorter
-// SYN→SYN-ACK RTT wins — the IPv4 preference used to be hardcoded, but
-// experience on Vultr shows carriers can silently throttle IPv4 on a POP
-// while IPv6 stays crystal-clear, and 1ms of RTT saved on a 1ms probe still
-// beats a path that was intermittently timing out last week. A hard 2× RTT
-// guard prevents flips whenever the two are within 2× of each other — IPv4
-// keeps its original preference inside the guard zone since stability beats
-// a fractional RTT win on a single sample.
-//
-// If only one address is non-empty it is returned directly without probing.
-// If neither answers, hostIPv4 is returned — failing closed on the address
-// we most expect to work surfaces path problems instead of silently falling
-// back to a path that might also be broken in ways we haven't measured.
-func reachableHostOf(ctx context.Context, hostIPv4, hostIPv6 string, port uint16, timeout time.Duration) (host string, v4RTT, v6RTT time.Duration) {
-	return core.ReachableHostOf(ctx, hostIPv4, hostIPv6, port, timeout)
-}
-
-// reachableHost is the per-Server convenience wrapper around reachableHostOf.
-func (s *Server) reachableHost(ctx context.Context, port uint16) string {
-	h, _, _ := reachableHostOf(ctx, s.IP, s.IPv6, port, 800*time.Millisecond)
-	return h
 }
 
 // serverFromURI is the inverse of Server.URI(): it parses a hysteria2

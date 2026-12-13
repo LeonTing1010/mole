@@ -125,14 +125,6 @@ type Supervisor struct {
 	// health and recovery are measured independently of this optional module.
 	brutalUnpaced atomic.Bool
 	realityAddr   string
-	// serverIP / serverIPv6 / serverPort — runtime path watch inputs.
-	// Empty when the node has only one address family.
-	serverIP   string
-	serverIPv6 string
-	serverPort uint16
-	// pathMu protects probeAddr and realityAddr against concurrent reads by
-	// the probe goroutine while runPathWatch is updating them.
-	pathMu sync.Mutex
 	fallbackMu    sync.Mutex
 	fallback      fallbackState
 
@@ -251,14 +243,6 @@ type SupervisorOpts struct {
 	// logged at startup so a disarmed watcher is discoverable later instead of
 	// only at the moment it fails to fire.
 	LidDestroyOffReason string
-
-	// ServerIP / ServerIPv6 / ServerPort enable the runtime path-watch goroutine.
-	// When both address families are present, runPathWatch periodically re-probes
-	// and flips the tunnel if the currently-active family has become significantly
-	// worse. Leave one empty to run a single-stack node (no path watch).
-	ServerIP   string
-	ServerIPv6 string
-	ServerPort uint16
 }
 
 // NewSupervisor builds a supervisor ready to start. It does not start sing-box.
@@ -300,9 +284,6 @@ func NewSupervisor(configPath, serverName string, opts SupervisorOpts) *Supervis
 		hasReality:        opts.HasRealityLeg,
 		verifyLegEgress:   opts.VerifyLegEgress,
 		realityAddr:       opts.RealityAddr,
-		serverIP:          opts.ServerIP,
-		serverIPv6:        opts.ServerIPv6,
-		serverPort:        opts.ServerPort,
 		destroyOnLidClose: opts.DestroyOnLidClose,
 		onIdleDestroy:     opts.OnIdleDestroy,
 		verifyServerGone:  opts.VerifyServerGone,
@@ -480,18 +461,6 @@ func (s *Supervisor) Run(ctx context.Context) error {
 		}()
 	}
 
-	// Goroutine F (optional): re-probe VPS address families at runtime and
-	// flip the tunnel if the currently-active family has become significantly
-	// worse. Only runs when both ServerIP and ServerIPv6 are available.
-	if s.serverIP != "" && s.serverIPv6 != "" {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			defer recoverPanic("path-watch")
-			s.runPathWatch(ctx)
-		}()
-	}
-
 	wg.Wait()
 	close(s.doneCh)
 	return nil
@@ -525,6 +494,7 @@ func (s *Supervisor) runLifecycle(ctx context.Context) {
 		case <-s.stopCh:
 			return
 		case <-exit:
+			s.resetKeepaliveCount()
 			runFor := time.Since(startedAt)
 			if runFor > 30*time.Second {
 				backoff = time.Second
@@ -545,6 +515,7 @@ func (s *Supervisor) runLifecycle(ctx context.Context) {
 				log.Printf("restart failed: %v", err)
 				continue
 			}
+			s.resetKeepaliveCount()
 			_ = utils.WriteState(s.snapshot())
 			log.Printf("sing-box restarted")
 		}

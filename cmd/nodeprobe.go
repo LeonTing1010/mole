@@ -1,9 +1,11 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -12,10 +14,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
+	"syscall"
 	"time"
 
 	"github.com/LeonTing1010/mole/config"
-	"github.com/LeonTing1010/mole/core"
 	"github.com/LeonTing1010/mole/utils"
 )
 
@@ -23,7 +26,7 @@ import (
 // Using the active daemon here could accidentally verify the previous server.
 type protocolProbe struct {
 	server Server
-	ports  map[string]int
+	paths  map[string][]verificationPath
 	cmd    *exec.Cmd
 	cancel context.CancelFunc
 	done   chan error
@@ -31,7 +34,49 @@ type protocolProbe struct {
 	log    *os.File
 }
 
+type verificationPath struct {
+	nodeEndpoint
+	port, tuningPort int
+}
+
+// The qualified engine logs this after its listeners have started.
+type verificationStartup struct {
+	ready chan struct{}
+	tail  []byte
+}
+
+func (s *verificationStartup) Write(p []byte) (int, error) {
+	const marker = "sing-box started ("
+	select {
+	case <-s.ready:
+		return len(p), nil
+	default:
+	}
+	s.tail = append(s.tail, p...)
+	if bytes.Contains(s.tail, []byte(marker)) {
+		close(s.ready)
+		s.tail = nil
+	} else if len(s.tail) >= len(marker) {
+		s.tail = s.tail[:copy(s.tail, s.tail[len(s.tail)-len(marker)+1:])]
+	}
+	return len(p), nil
+}
+
 func newProtocolProbe(parent context.Context, srv Server) (*protocolProbe, error) {
+	// The helper binds its own ports after we release the reservations.
+	// Retry a collision in that hand-off with a fresh set of ports.
+	var err error
+	for range 3 {
+		var probe *protocolProbe
+		probe, err = startProtocolProbe(parent, srv)
+		if !errors.Is(err, syscall.EADDRINUSE) || parent.Err() != nil {
+			return probe, err
+		}
+	}
+	return nil, err
+}
+
+func startProtocolProbe(parent context.Context, srv Server) (*protocolProbe, error) {
 	bin, err := exec.LookPath("sing-box")
 	if err != nil {
 		return nil, fmt.Errorf("protocol verification requires sing-box: %w", err)
@@ -45,66 +90,63 @@ func newProtocolProbe(parent context.Context, srv Server) (*protocolProbe, error
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(parent)
-	p := &protocolProbe{server: srv, ports: map[string]int{}, cancel: cancel, done: make(chan error, 1), dir: dir}
+	p := &protocolProbe{server: srv, paths: map[string][]verificationPath{}, cancel: cancel, done: make(chan error, 1), dir: dir}
 	ok := false
 	defer func() {
 		if !ok {
 			p.Close()
 		}
 	}()
-	// Pick the reachable address family up front so sing-box outbound URIs
-	// point at a path that actually works. linkHost() hard-prefers IPv4, which
-	// is exactly wrong when the carrier has dark-poisoned that family on this
-	// POP while IPv6 still answers — the Probe method already handles this
-	// for the protocol-layer dial, but sing-box was still being fed a URI
-	// built on the dead address.
-	probeCtx, probeCancel := context.WithTimeout(ctx, 2*time.Second)
-	host, _, _ := reachableHostOf(probeCtx, srv.IP, srv.IPv6, srv.Port, nodeProbeTimeout)
-	probeCancel()
-	if host == "" {
-		host = serverHost(srv) // static fallback if both are empty
-	}
-
 	var inbounds, outbounds, rules []any
+	var listeners []net.Listener
+	defer func() {
+		for _, l := range listeners {
+			l.Close()
+		}
+	}()
+	forward := func(tag, outbound, target string, targetPort int) (int, error) {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return 0, err
+		}
+		listeners = append(listeners, l)
+		port := l.Addr().(*net.TCPAddr).Port
+		inbounds = append(inbounds, map[string]any{"type": "direct", "tag": tag, "listen": "127.0.0.1", "listen_port": port, "override_address": target, "override_port": targetPort})
+		rules = append(rules, map[string]any{"inbound": []string{tag}, "action": "route", "outbound": outbound})
+		return port, nil
+	}
 	h, r := wantsLegs(srv)
 	for _, leg := range []string{"hy2", "reality"} {
 		if (leg == "hy2" && !h) || (leg == "reality" && !r) {
 			continue
 		}
-		uri := srv.URIForHost(host)
-		if leg == "reality" && !srv.isReality() {
-			uri = srv.StandbyURIForHost(host)
-		}
-		out, err := config.ParseOutbound(uri)
-		if err != nil {
-			return nil, fmt.Errorf("invalid %s identity", leg)
-		}
-		out.Tag = "verify-" + leg
-		l, err := net.Listen("tcp", "127.0.0.1:0")
+		endpoints, err := srv.endpoints(leg)
 		if err != nil {
 			return nil, err
 		}
-		port := l.Addr().(*net.TCPAddr).Port
-		l.Close()
-		p.ports[leg] = port
-		outbounds = append(outbounds, out)
-		inbounds = append(inbounds, map[string]any{"type": "direct", "tag": leg, "listen": "127.0.0.1", "listen_port": port, "override_address": "cloudflare.com", "override_port": 443})
-		rules = append(rules, map[string]any{"inbound": []string{leg}, "action": "route", "outbound": out.Tag})
-	}
-	// Read tuning through the authenticated node loopback, independently of
-	// external HTTPS protocol readiness. Older nodes may have no such endpoint.
-	if r {
-		l, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			return nil, err
+		for i, endpoint := range endpoints {
+			out, err := config.ParseOutbound(endpoint.uri)
+			if err != nil {
+				return nil, fmt.Errorf("invalid %s identity", leg)
+			}
+			tag := fmt.Sprintf("%s-%d", leg, i)
+			out.Tag = "verify-" + tag
+			outbounds = append(outbounds, out)
+			path := verificationPath{nodeEndpoint: endpoint}
+			path.port, err = forward(tag, out.Tag, "cloudflare.com", 443)
+			if err != nil {
+				return nil, err
+			}
+			if leg == "reality" {
+				path.tuningPort, err = forward("tuning-"+tag, out.Tag, "127.0.0.1", 8098)
+				if err != nil {
+					return nil, err
+				}
+			}
+			p.paths[leg] = append(p.paths[leg], path)
 		}
-		port := l.Addr().(*net.TCPAddr).Port
-		l.Close()
-		p.ports["tuning"] = port
-		inbounds = append(inbounds, map[string]any{"type": "direct", "tag": "tuning", "listen": "127.0.0.1", "listen_port": port, "override_address": "127.0.0.1", "override_port": 8098})
-		rules = append(rules, map[string]any{"inbound": []string{"tuning"}, "action": "route", "outbound": "verify-reality"})
 	}
-	data, err := json.Marshal(map[string]any{"log": map[string]any{"level": "error"}, "inbounds": inbounds, "outbounds": outbounds, "route": map[string]any{"rules": rules, "default_interface": ifi.Name}})
+	data, err := json.Marshal(map[string]any{"log": map[string]any{"level": "info"}, "inbounds": inbounds, "outbounds": outbounds, "route": map[string]any{"rules": rules, "default_interface": ifi.Name}})
 	if err != nil {
 		return nil, err
 	}
@@ -117,21 +159,40 @@ func newProtocolProbe(parent context.Context, srv Server) (*protocolProbe, error
 		return nil, err
 	}
 	p.cmd = exec.CommandContext(ctx, bin, "run", "-c", path)
-	p.cmd.Stdout = p.log
-	p.cmd.Stderr = p.log
+	startup := &verificationStartup{ready: make(chan struct{})}
+	p.cmd.Stdout = io.MultiWriter(p.log, startup)
+	p.cmd.Stderr = p.cmd.Stdout
+	for _, l := range listeners {
+		l.Close()
+	}
 	if err = p.cmd.Start(); err != nil {
 		p.cmd = nil
 		return nil, err
 	}
-	go func() { p.done <- p.cmd.Wait() }()
-	// Only allow the helper to start; this is not node readiness evidence.
+	go func(cmd *exec.Cmd) { p.done <- cmd.Wait() }(p.cmd)
+	// The startup message confirms the local listeners are ready. Protocol
+	// readiness still requires the authenticated request below.
+	startTimer := time.NewTimer(5 * time.Second)
+	defer startTimer.Stop()
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
-	case <-p.done:
+	case err := <-p.done:
 		p.cmd = nil
-		return nil, fmt.Errorf("verification engine exited before probing")
-	case <-time.After(200 * time.Millisecond):
+		log, readErr := os.Open(filepath.Join(dir, "engine.log"))
+		if readErr != nil {
+			return nil, fmt.Errorf("verification engine exited before probing: %v", err)
+		}
+		defer log.Close()
+		data, _ := io.ReadAll(io.LimitReader(log, 4096))
+		detail := strings.TrimSpace(string(data))
+		if strings.Contains(detail, syscall.EADDRINUSE.Error()) {
+			return nil, fmt.Errorf("verification listener: %w", syscall.EADDRINUSE)
+		}
+		return nil, fmt.Errorf("verification engine exited before probing (%v): %s", err, detail)
+	case <-startTimer.C:
+		return nil, fmt.Errorf("verification engine did not start within 5s")
+	case <-startup.ready:
 	}
 	ok = true
 	return p, nil
@@ -150,30 +211,29 @@ func (p *protocolProbe) Close() {
 }
 
 func (p *protocolProbe) Probe(parent context.Context, leg string) legReport {
+	report := legReport{Verdict: utils.ProbeError, Detail: "no verification endpoint"}
+	for _, path := range p.paths[leg] {
+		report = p.probePath(parent, leg, path)
+		if parent.Err() != nil {
+			return legReport{Verdict: utils.ProbeError, Err: parent.Err()}
+		}
+		if report.ok() {
+			break
+		}
+	}
+	return report
+}
+
+func (p *protocolProbe) probePath(parent context.Context, leg string, path verificationPath) legReport {
 	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
-	// Prefer whichever address family is actually reachable for TCP/443, so
-	// we don't probe the IPv4 of a node whose IPv4 path is dark but whose
-	// IPv6 path is still perfectly healthy. The reachability probe itself is
-	// bound to the physical interface to avoid hairpinning through the tunnel.
-	host, _, _ := reachableHostOf(ctx, p.server.IP, p.server.IPv6, p.server.Port, nodeProbeTimeout)
-	if host == "" {
-		host = serverHost(p.server) // static fallback if both are empty
-	}
-	addr := net.JoinHostPort(host, strconv.Itoa(int(p.server.Port)))
-	var v utils.ProbeVerdict
-	var err error
-	if leg == "hy2" {
-		_, v, err = core.ProbeHy2UDPContext(ctx, addr, p.server.ObfsPassword, nodeProbeTimeout)
-	} else {
-		_, v, err = core.ProbeTCPContext(ctx, realityAddrFor(p.server, host), nodeProbeTimeout)
-	}
+	_, v, err := p.server.probeEndpoint(ctx, leg, path.addr, nodeProbeTimeout)
 	if v != utils.ProbeAlive {
 		return legReport{Verdict: v, Err: err, Detail: describeProbeError(err)}
 	}
 	start := time.Now()
 	transport := &http.Transport{DisableKeepAlives: true, TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12}, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, "tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(p.ports[leg])))
+		return (&net.Dialer{}).DialContext(ctx, "tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(path.port)))
 	}}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
@@ -187,7 +247,7 @@ func (p *protocolProbe) Probe(parent context.Context, leg string) legReport {
 	if err != nil || resp.StatusCode != 200 || len(body) == 0 || len(body) > 65536 {
 		return legReport{Verdict: utils.ProbeError, Err: fmt.Errorf("invalid HTTPS response (HTTP %d)", resp.StatusCode), Detail: "invalid HTTPS payload"}
 	}
-	return legReport{Verdict: utils.ProbeAlive, RTT: time.Since(start), Detail: "authenticated HTTPS payload received"}
+	return legReport{Verdict: utils.ProbeAlive, RTT: time.Since(start), Detail: "authenticated HTTPS payload received", tuningPort: path.tuningPort}
 }
 
 func describeProbeError(err error) string {
@@ -197,8 +257,7 @@ func describeProbeError(err error) string {
 	return err.Error()
 }
 
-func (p *protocolProbe) Tuning(parent context.Context) nodeTuningReport {
-	port := p.ports["tuning"]
+func (p *protocolProbe) Tuning(parent context.Context, port int) nodeTuningReport {
 	if port == 0 {
 		return nodeTuningReport{Status: "unobserved"}
 	}

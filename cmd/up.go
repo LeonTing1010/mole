@@ -14,7 +14,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"syscall"
 	"time"
 
@@ -80,12 +79,6 @@ func runParent() error {
 	if err := utils.CheckAlreadyRunning(); err != nil {
 		return err
 	}
-
-	// CheckAlreadyRunning passed → no live mole daemon. But a previous daemon
-	// may have been SIGKILL'd / OOM'd, leaving its sing-box child orphaned and
-	// still holding TUN + the Clash API port. Sweep both state.json and
-	// ps(1) to clean any leftover sing-box before we daemonize.
-	core.KillOrphanedSingboxes(utils.SingboxConfigPath())
 
 	// `sudo mole up` can never arm destroy-on-lid-close, so refuse it instead of
 	// warning about it. sudo runs the binary rather than the shell, so a
@@ -170,49 +163,6 @@ func runParent() error {
 		return reExecViaSudo()
 	}
 
-	srv, err := ActiveServer()
-	if err != nil {
-		return err
-	}
-
-	// Probe both families so the tunnel outbound uses whichever address
-	// path actually works. IPv4 silent with IPv6 healthy is a real carrier
-	// failure mode on some Vultr POPs — without this probe we'd pin IPv4
-	// and end up with a tunnel whose server field points at a dead path.
-	probeCtx, probeCancel := context.WithTimeout(context.Background(), 2*time.Second)
-	reachable, v4RTT, v6RTT := reachableHostOf(probeCtx, srv.IP, srv.IPv6, srv.Port, 800*time.Millisecond)
-	probeCancel()
-	fmt.Printf("🌐 reachable address for port %d: %s", srv.Port, reachable)
-	switch {
-	case reachable == srv.IPv6 && reachable != "":
-		fmt.Printf("  (v4 %s rtt=%v, v6 rtt=%v — picked v6)\n", srv.IP, v4RTT.Truncate(time.Millisecond), v6RTT.Truncate(time.Millisecond))
-	case reachable != srv.IP && reachable != "":
-		fmt.Printf("  (preferred IPv4 %s was silent, falling back — v4 rtt=%v, v6 rtt=%v)\n", srv.IP, v4RTT.Truncate(time.Millisecond), v6RTT.Truncate(time.Millisecond))
-	default:
-		fmt.Printf("  (v4 rtt=%v, v6 rtt=%v)\n", v4RTT.Truncate(time.Millisecond), v6RTT.Truncate(time.Millisecond))
-	}
-	// Assemble URIs using the reachable host. Don't mutate srv — the
-	// kill-switch still needs both IP/IPv6 for its PF rules.
-	hostFor := func() string {
-		h := reachable
-		if h == "" {
-			h = srv.IP
-		}
-		if h == "" {
-			h = srv.IPv6
-		}
-		return h
-	}()
-	uri := srv.URIForHost(hostFor)
-	fmt.Printf("🔗 URI: %s\n", maskURI(uri))
-	// The co-hosted REALITY leg, when this node runs one. It becomes a second
-	// member of the same proxy selector, so the supervisor can move traffic off
-	// UDP without restarting sing-box. Empty on a single-leg node.
-	standby := srv.StandbyURIForHost(hostFor)
-	if standby != "" {
-		fmt.Println("🎭 Standby leg: VLESS+REALITY over TCP/443 (auto-failover armed)")
-	}
-
 	// Pre-cache geo rule-sets locally so sing-box can start even if the VPS
 	// is unreachable. Without this, a dead VPS becomes a hard startup failure
 	// (rule-sets routed through the proxy outbound) instead of a soft
@@ -229,29 +179,6 @@ func runParent() error {
 	if !noKillSwitch {
 		utils.EnsureCNCIDRs()
 	}
-
-	cfg, err := config.BuildWithStandby(uri, standby)
-	if err != nil {
-		return fmt.Errorf("build config: %w", err)
-	}
-
-	if utils.ReadCeilingSetting().Tune {
-		cfg.EnableStartupTune()
-	}
-
-	// Validate config doesn't reference missing rule-sets
-	if err := config.Validate(cfg); err != nil {
-		return fmt.Errorf("config validation failed: %w", err)
-	}
-
-	cfgPath := utils.SingboxConfigPath()
-	if err := config.Save(cfg, cfgPath); err != nil {
-		return fmt.Errorf("save config: %w", err)
-	}
-	if err := core.PreflightEngine(cfgPath); err != nil {
-		return fmt.Errorf("engine preflight: %w", err)
-	}
-	fmt.Printf("📋 Config: %s\n", cfgPath)
 
 	fmt.Println("🚀 Starting VPN...")
 
@@ -297,9 +224,40 @@ func runParent() error {
 	return nil
 }
 
+func saveStartupConfig(paths startupPaths, path string, check func(string) error) error {
+	primary, standby := paths.hy2.uri, paths.reality.uri
+	if primary == "" {
+		primary, standby = standby, ""
+	}
+	cfg, err := config.BuildWithStandby(primary, standby)
+	if err != nil {
+		return fmt.Errorf("build config: %w", err)
+	}
+	if utils.ReadCeilingSetting().Tune {
+		cfg.EnableStartupTune()
+	}
+	if err := config.Validate(cfg); err != nil {
+		return fmt.Errorf("config validation failed: %w", err)
+	}
+	return config.SaveChecked(cfg, path, check)
+}
+
 // runDaemon is the detached child: it takes over DNS, starts sing-box, and
 // runs the supervisor until SIGTERM/SIGINT.
 func runDaemon() error {
+	// Serialize the complete engine lifetime, including configuration publication.
+	lock, err := os.OpenFile(utils.PIDPath()+".lock", os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return fmt.Errorf("acquire daemon lock: %w", err)
+	}
+	if err := utils.CheckAlreadyRunning(); err != nil {
+		return err
+	}
+
 	if err := utils.WritePID(); err != nil {
 		return fmt.Errorf("write pid: %w", err)
 	}
@@ -311,10 +269,17 @@ func runDaemon() error {
 		return err
 	}
 
-	cfgPath := utils.SingboxConfigPath()
-	if err := core.PreflightEngine(cfgPath); err != nil {
-		return fmt.Errorf("engine preflight before network takeover: %w", err)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	paths, err := selectStartupPaths(ctx, *srv, srv.probeEndpoint)
+	if err != nil {
+		return err
 	}
+	cfgPath := utils.SingboxConfigPath()
+	if err := saveStartupConfig(paths, cfgPath, core.PreflightEngine); err != nil {
+		return err
+	}
+	core.KillOrphanedSingboxes(cfgPath)
 
 	// TUN needs DNS takeover on macOS. Defer restore so any clean exit path resets it.
 	// Register recovery before takeover, including partially applied failures.
@@ -372,38 +337,8 @@ func runDaemon() error {
 	// the same pattern as ssh keys and kubeconfig; persistence is the
 	// default and matches how users expect a long-term credential to work.
 
-	// Probe both families before arming the kill switch / starting sing-box,
-	// so supervisor probeAddr / RealityAddr follow whichever path actually
-	// works. We do this here (runDaemon, before sing-box starts) rather than
-	// in runParent because runParent runs before sudo and its result would be
-	// lost across the re-exec boundary anyway. By this point sing-box is not
-	// up yet, so the default kernel route has no tunnel hairpin to fight.
-	reachable := serverHost(*srv) // default; will be overridden if v6 probes
-	if srv.IP != "" && srv.IPv6 != "" {
-		probeCtx, probeCancel := context.WithTimeout(context.Background(), 2*time.Second)
-		picked, _, _ := reachableHostOf(probeCtx, srv.IP, srv.IPv6, srv.Port, 800*time.Millisecond)
-		probeCancel()
-		if picked != "" {
-			reachable = picked
-		}
-	}
-
-	// Probe address must use the reachable host above, not the static
-	// serverHost() IPv4-first default. The supervisor's UDP hy2 probe and
-	// TCP REALITY probe both run outside the tunnel — if we pin an address
-	// family that the carrier just dropped, every probe will timeout and
-	// the health verdict flips to dark even though the tunnel itself is
-	// carrying traffic over the sibling family just fine.
-	probeHost := reachable
-	if strings.Contains(probeHost, ":") && !strings.HasPrefix(probeHost, "[") {
-		probeHost = "[" + probeHost + "]"
-	}
-	probeAddr := fmt.Sprintf("%s:%d", probeHost, srv.Port)
-
-	realityAddr := realityAddrFor(*srv, reachable)
-
 	realityStart := srv.RealityDownMbps
-	if srv.RealityRateAuto && realityStart > 0 && srv.StandbyURI() != "" {
+	if srv.RealityRateAuto && realityStart > 0 && srv.hasStandbyLeg() {
 		ceiling := srv.Schedule().RealityRateCeiling(realityStart)
 		network := core.RealityNetworkKey(context.Background())
 		if saved := utils.ReadTunedRealityRate(srv.Name, network, realityStart); saved > 0 && saved <= ceiling {
@@ -416,7 +351,7 @@ func runDaemon() error {
 		// Direct UDP probe to the VPS hy2 endpoint — avoids the DNS-loop bug
 		// where DoT-to-1.1.1.1 hiccups got misread as VPS death and reported a
 		// healthy VPS as down in `mole status`.
-		ProbeAddr: probeAddr,
+		ProbeAddr: paths.hy2.addr,
 		// The probe has to speak the server's obfuscation or it decodes to
 		// noise on arrival, goes unanswered, and reports a dark path through a
 		// working tunnel.
@@ -429,22 +364,12 @@ func runDaemon() error {
 		RealityRateStart: realityStart,
 		RealityRateAuto:  srv.RealityRateAuto,
 		BrutalGain:       srv.BrutalGain,
-		// Arms the automatic failover to the REALITY leg. Derived from the same
-		// StandbyURI the parent built the config from, so the flag and the
-		// selector member it names can never disagree — selecting a member
-		// sing-box never heard of would fail the call and strand traffic on a
-		// leg already proven dark.
-		HasRealityLeg:   srv.StandbyURI() != "",
-		VerifyLegEgress: srv.StandbyURI() != "",
+		// The daemon builds the selector and the probe targets together.
+		HasRealityLeg:   srv.hasStandbyLeg(),
+		VerifyLegEgress: srv.hasStandbyLeg(),
 		// For the out-of-tunnel TCP probe that separates "the node refuses the
 		// port" from "the path drops it" when the leg is being re-tested.
-		RealityAddr: realityAddr,
-		// Server IP / IPv6 / port — enables runtime path watch that re-probes
-		// both address families every 15 min and flips the tunnel if the
-		// currently-active family has gone dark. Empty = single-stack node.
-		ServerIP:   srv.IP,
-		ServerIPv6: srv.IPv6,
-		ServerPort: srv.Port,
+		RealityAddr: paths.reality.addr,
 		// Idle-destroy. Off unless asked for; when on, the watcher deletes this
 		// server once nothing has gone abroad for the configured window and then
 		// stops the daemon, so the deferred DNS restore and kill-switch unload
@@ -478,15 +403,14 @@ func runDaemon() error {
 		VerifyServerGone: verifyActiveServerGone,
 	})
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
 	// Install the node's pacing rule BEFORE the production engine exists.
 	// TCP Brutal classifies only sockets created after the rule is in place, and
 	// the engine's mux pool is long-lived: a session dialled before the first
 	// successful push keeps the kernel default (bbr) until it is torn down, so
 	// the whole tunnel stays unpaced even though every later push succeeds.
-	preflightPacing(ctx, srv, realityStart)
+	if srv.hasStandbyLeg() {
+		preflightPacing(ctx, srv, paths.reality.uri, realityStart)
+	}
 
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
@@ -588,8 +512,8 @@ func refreshStaleCachesAfterTunnel(ctx context.Context) {
 // immediately, so some mux session could be dialled before the rule exists.
 // A rate push over a non-mux socket installs the rule for this client's /32
 // without ever entering the pool.
-func preflightPacing(ctx context.Context, srv *Server, rate int) {
-	uri, gain := srv.StandbyURI(), srv.BrutalGain
+func preflightPacing(ctx context.Context, srv *Server, uri string, rate int) {
+	gain := srv.BrutalGain
 	if uri == "" {
 		return
 	}
@@ -773,8 +697,8 @@ func waitForDaemonReady(pid int, timeout time.Duration) error {
 
 		// Check if PID file exists with our PID
 		pidFromFile, err := utils.ReadPID()
-		if err == nil && pidFromFile != pid {
-			// PID file exists but has different PID - another instance is running
+		if (err == nil && pidFromFile != pid) || !utils.IsAlive(pid) {
+			// Another daemon owns the PID file, or this child already exited.
 			return fmt.Errorf("daemon exited early")
 		}
 		// If PID file doesn't exist yet (err != nil) or matches our PID,
