@@ -306,3 +306,35 @@ func TestVerificationEnginePinsEveryDiagnosticEndpoint(t *testing.T) {
 		}
 	}
 }
+
+func TestVerifierRetriesBindCollision(t *testing.T) {
+	if _, err := utils.DefaultPhysicalInterface(); err != nil {
+		t.Skipf("no physical interface for verification helper: %v", err)
+	}
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	marker := filepath.Join(dir, "attempts")
+	t.Setenv("MOLE_COLLISION_MARKER", marker)
+	const script = `#!/bin/sh
+if [ ! -e "$MOLE_COLLISION_MARKER" ]; then
+  echo collision > "$MOLE_COLLISION_MARKER"
+  echo "FATAL listen tcp 127.0.0.1:12345: bind: address already in use" >&2
+  exit 1
+fi
+echo success >> "$MOLE_COLLISION_MARKER"
+echo "sing-box started (0.01s)"
+exec /bin/sleep 10
+`
+	if err := os.WriteFile(filepath.Join(dir, "sing-box"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	p, err := newProtocolProbe(context.Background(), testDualNode())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	attempts, err := os.ReadFile(marker)
+	if err != nil || string(attempts) != "collision\nsuccess\n" {
+		t.Fatalf("attempts %q: %v", attempts, err)
+	}
+}

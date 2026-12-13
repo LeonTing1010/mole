@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -36,6 +37,29 @@ type protocolProbe struct {
 type verificationPath struct {
 	nodeEndpoint
 	port, tuningPort int
+}
+
+// The qualified engine logs this after its listeners have started.
+type verificationStartup struct {
+	ready chan struct{}
+	tail  []byte
+}
+
+func (s *verificationStartup) Write(p []byte) (int, error) {
+	const marker = "sing-box started ("
+	select {
+	case <-s.ready:
+		return len(p), nil
+	default:
+	}
+	s.tail = append(s.tail, p...)
+	if bytes.Contains(s.tail, []byte(marker)) {
+		close(s.ready)
+		s.tail = nil
+	} else if len(s.tail) >= len(marker) {
+		s.tail = s.tail[:copy(s.tail, s.tail[len(s.tail)-len(marker)+1:])]
+	}
+	return len(p), nil
 }
 
 func newProtocolProbe(parent context.Context, srv Server) (*protocolProbe, error) {
@@ -122,7 +146,7 @@ func startProtocolProbe(parent context.Context, srv Server) (*protocolProbe, err
 			p.paths[leg] = append(p.paths[leg], path)
 		}
 	}
-	data, err := json.Marshal(map[string]any{"log": map[string]any{"level": "error"}, "inbounds": inbounds, "outbounds": outbounds, "route": map[string]any{"rules": rules, "default_interface": ifi.Name}})
+	data, err := json.Marshal(map[string]any{"log": map[string]any{"level": "info"}, "inbounds": inbounds, "outbounds": outbounds, "route": map[string]any{"rules": rules, "default_interface": ifi.Name}})
 	if err != nil {
 		return nil, err
 	}
@@ -135,8 +159,9 @@ func startProtocolProbe(parent context.Context, srv Server) (*protocolProbe, err
 		return nil, err
 	}
 	p.cmd = exec.CommandContext(ctx, bin, "run", "-c", path)
-	p.cmd.Stdout = p.log
-	p.cmd.Stderr = p.log
+	startup := &verificationStartup{ready: make(chan struct{})}
+	p.cmd.Stdout = io.MultiWriter(p.log, startup)
+	p.cmd.Stderr = p.cmd.Stdout
 	for _, l := range listeners {
 		l.Close()
 	}
@@ -145,7 +170,10 @@ func startProtocolProbe(parent context.Context, srv Server) (*protocolProbe, err
 		return nil, err
 	}
 	go func(cmd *exec.Cmd) { p.done <- cmd.Wait() }(p.cmd)
-	// Only allow the helper to start; this is not node readiness evidence.
+	// The startup message confirms the local listeners are ready. Protocol
+	// readiness still requires the authenticated request below.
+	startTimer := time.NewTimer(5 * time.Second)
+	defer startTimer.Stop()
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
@@ -162,7 +190,9 @@ func startProtocolProbe(parent context.Context, srv Server) (*protocolProbe, err
 			return nil, fmt.Errorf("verification listener: %w", syscall.EADDRINUSE)
 		}
 		return nil, fmt.Errorf("verification engine exited before probing (%v): %s", err, detail)
-	case <-time.After(200 * time.Millisecond):
+	case <-startTimer.C:
+		return nil, fmt.Errorf("verification engine did not start within 5s")
+	case <-startup.ready:
 	}
 	ok = true
 	return p, nil
