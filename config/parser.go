@@ -23,8 +23,10 @@ import (
 func ParseOutbound(uri string) (*OutboundConfig, error) { return parseServerURL(uri) }
 
 // Build assembles a sing-box config from a server URI (vless://, hy2://).
-func Build(serverURI string) (*SingboxConfig, error) {
-	return BuildWithStandby(serverURI, "")
+// extraVPSIPs lists additional VPS IPs (other address family) that also need
+// a /32 direct bypass rule so SSH/scp to the VPS never travels through the tunnel.
+func Build(serverURI string, extraVPSIPs ...string) (*SingboxConfig, error) {
+	return BuildWithStandby(serverURI, "", extraVPSIPs...)
 }
 
 // BuildWithStandby is Build plus a second, co-hosted transport for the route to
@@ -39,7 +41,9 @@ func Build(serverURI string) (*SingboxConfig, error) {
 // is needed — is that swapping transports must not restart sing-box. A restart
 // rebuilds the TUN, which is a real outage, and it would land in the middle of
 // the exact episode the standby leg exists to survive.
-func BuildWithStandby(serverURI, standbyURI string) (*SingboxConfig, error) {
+// extraVPSIPs lists additional VPS IPs (other address family) that also need
+// a /32 direct bypass rule so SSH/scp to the VPS never travels through the tunnel.
+func BuildWithStandby(serverURI, standbyURI string, extraVPSIPs ...string) (*SingboxConfig, error) {
 	outbound, err := parseServerURL(serverURI)
 	if err != nil {
 		return nil, err
@@ -63,7 +67,7 @@ func BuildWithStandby(serverURI, standbyURI string) (*SingboxConfig, error) {
 	inbounds, proxyOutbounds, hasRateLeg := buildInbounds(hasReality, hy2GateTarget, standbyURI, proxyOutbounds)
 
 	baseRules := buildBaseRules(hasReality, hasRateLeg, hy2GateTarget)
-	systemRules := buildSystemRules(outbound, standbyURI)
+	systemRules := buildSystemRules(outbound, standbyURI, extraVPSIPs...)
 
 	// Hot rule-set materialization — domain rules split into local rule-sets
 	// for live-reload; inline rules + hotRefs + systemRules form the route chain.
@@ -312,22 +316,34 @@ func buildBaseRules(hasReality, hasRateLeg bool, hy2GateTarget string) []RouteRu
 }
 
 // buildSystemRules appends VPS-IP direct bypass, catch-all private IPs,
-// geoip-cn direct, and the final proxy rule.
-func buildSystemRules(outbound *OutboundConfig, standbyURI string) []RouteRule {
+// geoip-cn direct, and the final proxy rule. extraVPSIPs lists additional
+// VPS IPs (other address family) that also need /32 direct rules.
+func buildSystemRules(outbound *OutboundConfig, standbyURI string, extraVPSIPs ...string) []RouteRule {
 	rules := []RouteRule{
 		{IPCIDR: []string{"1.1.1.1/32", "223.5.5.5/32"}, Outbound: "direct"},
 		{IPCIDR: []string{"192.168.0.0/16", "127.0.0.0/8"}, Outbound: "direct"},
 		{IPCIDR: []string{"10.0.0.0/8", "172.16.0.0/12", "169.254.0.0/16"}, Outbound: "block"},
 	}
+	// Collect all VPS IPs that need /32 direct bypass rules.
+	vpsIPs := map[string]bool{}
 	if ip := net.ParseIP(outbound.Server); ip != nil {
-		rules = append(rules, RouteRule{IPCIDR: []string{ip.String() + "/32"}, Outbound: "direct"})
+		vpsIPs[ip.String()] = true
 	}
 	if standbyURI != "" {
-		if sb, err := parseServerURL(standbyURI); err == nil && sb.Server != outbound.Server {
+		if sb, err := parseServerURL(standbyURI); err == nil {
 			if ip := net.ParseIP(sb.Server); ip != nil {
-				rules = append(rules, RouteRule{IPCIDR: []string{ip.String() + "/32"}, Outbound: "direct"})
+				vpsIPs[ip.String()] = true
 			}
 		}
+	}
+	for _, raw := range extraVPSIPs {
+		raw = strings.Trim(raw, "[]")
+		if ip := net.ParseIP(raw); ip != nil {
+			vpsIPs[ip.String()] = true
+		}
+	}
+	for ip := range vpsIPs {
+		rules = append(rules, RouteRule{IPCIDR: []string{ip + "/32"}, Outbound: "direct"})
 	}
 	rules = append(rules,
 		RouteRule{IPCIDR: []string{"198.18.0.0/15"}, Outbound: "proxy"},

@@ -224,12 +224,12 @@ func runParent() error {
 	return nil
 }
 
-func saveStartupConfig(paths startupPaths, path string, check func(string) error) error {
+func saveStartupConfig(paths startupPaths, path string, check func(string) error, extraVPSIPs ...string) error {
 	primary, standby := paths.hy2.uri, paths.reality.uri
 	if primary == "" {
 		primary, standby = standby, ""
 	}
-	cfg, err := config.BuildWithStandby(primary, standby)
+	cfg, err := config.BuildWithStandby(primary, standby, extraVPSIPs...)
 	if err != nil {
 		return fmt.Errorf("build config: %w", err)
 	}
@@ -276,7 +276,7 @@ func runDaemon() error {
 		return err
 	}
 	cfgPath := utils.SingboxConfigPath()
-	if err := saveStartupConfig(paths, cfgPath, core.PreflightEngine); err != nil {
+	if err := saveStartupConfig(paths, cfgPath, core.PreflightEngine, srv.IP, srv.IPv6); err != nil {
 		return err
 	}
 	core.KillOrphanedSingboxes(cfgPath)
