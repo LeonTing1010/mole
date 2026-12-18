@@ -63,25 +63,37 @@ func firstReachable[T any](ctx context.Context, candidates []T, check func(conte
 		cancel()
 		pending.Wait()
 	}()
-	results := make([]chan bool, len(candidates))
-	for i, candidate := range candidates {
-		results[i] = make(chan bool, 1)
-		pending.Add(1)
-		go func(result chan<- bool) {
-			defer pending.Done()
-			result <- check(ctx, candidate)
-		}(results[i])
+	type indexedResult struct {
+		i  int
+		ok bool
 	}
-	for i, result := range results {
+	fanout := make(chan indexedResult, len(candidates))
+	for i, candidate := range candidates {
+		pending.Add(1)
+		go func(i int, candidate T) {
+			defer pending.Done()
+			fanout <- indexedResult{i, check(ctx, candidate)}
+		}(i, candidate)
+	}
+	// Wait for ALL probes — we don't want a fast-failing family (IPv4, on a
+	// route or interface that can't even bind) to short-circuit us before the
+	// other family finishes. The 2026-12-16 "static route poisoned" session
+	// showed exactly that: IPv4 probe errored in microseconds, then the
+	// serial consumer loop hit ctx.Done() before IPv6's ~150ms round trip
+	// arrived, so the function returned false even though IPv6 was fully up.
+	done := make([]bool, len(candidates))
+	for range candidates {
 		select {
 		case <-ctx.Done():
-		case ok := <-result:
-			if ok && ctx.Err() == nil {
-				return candidates[i], true
-			}
-			continue
+			break
+		case r := <-fanout:
+			done[r.i] = r.ok
 		}
-		break
+	}
+	for i, ok := range done {
+		if ok {
+			return candidates[i], true
+		}
 	}
 	var zero T
 	return zero, false
@@ -90,6 +102,13 @@ func firstReachable[T any](ctx context.Context, candidates []T, check func(conte
 type startupPaths struct {
 	hy2, reality nodeEndpoint
 }
+
+// probeRoundTimeouts — three rounds of increasing budget to cover transient
+// uplink jitter. The 800ms fast path catches a healthy link; a single 1500ms
+// retry used to be enough for a slow RTT spike; the 2500ms third round exists
+// specifically for Wi-Fi reassoc / DHCP re-learn windows where the route to
+// the VPS is not yet programmed while the gateway is already reachable.
+var probeRoundTimeouts = []time.Duration{800 * time.Millisecond, 1500 * time.Millisecond, 2500 * time.Millisecond}
 
 func selectStartupPaths(ctx context.Context, srv Server, probe func(context.Context, string, string, time.Duration) (time.Duration, utils.ProbeVerdict, error)) (startupPaths, error) {
 	var paths startupPaths
@@ -107,10 +126,17 @@ func selectStartupPaths(ctx context.Context, srv Server, probe func(context.Cont
 		if err != nil {
 			return startupPaths{}, err
 		}
-		picked, ok := firstReachable(ctx, candidates, func(ctx context.Context, candidate nodeEndpoint) bool {
-			_, verdict, _ := probe(ctx, leg.name, candidate.addr, 800*time.Millisecond)
-			return verdict == utils.ProbeAlive
-		})
+		var picked nodeEndpoint
+		ok := false
+		for _, timeout := range probeRoundTimeouts {
+			picked, ok = firstReachable(ctx, candidates, func(ctx context.Context, candidate nodeEndpoint) bool {
+				_, verdict, _ := probe(ctx, leg.name, candidate.addr, timeout)
+				return verdict == utils.ProbeAlive
+			})
+			if ok {
+				break
+			}
+		}
 		if ok {
 			confirmed = true
 		} else {

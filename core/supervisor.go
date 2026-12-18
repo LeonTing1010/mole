@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -881,13 +882,16 @@ func (s *Supervisor) runLinkWatch(ctx context.Context) {
 			continue
 		}
 		s.invalidateLocalLink()
+		restartEngine := false
 		switch {
 		case now == "":
 			log.Printf("uplink lost (was %s) — the tunnel cannot recover until it returns; this is local, not the path", last)
 		case last == "":
 			log.Printf("uplink back (%s) — re-dialing the tunnel", now)
+			restartEngine = true
 		default:
 			log.Printf("uplink changed (%s → %s) — sessions are bound to the old address; re-dialing", last, now)
+			restartEngine = true
 		}
 		if last == "" && now != "" {
 			// A dark wake joins Wi-Fi seconds after it starts, often after the
@@ -897,11 +901,74 @@ func (s *Supervisor) runLinkWatch(ctx context.Context) {
 			go s.reconcileLidDebt("uplink back")
 		}
 		last = now
+		if restartEngine {
+			// sing-box's TCP and UDP sockets are bound to the old source address
+			// the kernel cached at connect time. A new address kills every write
+			// attempt with `can't assign requested address`, but the engine has
+			// no way to know it should tear those sockets down. The keepalive
+			// poke is not enough — it rides the same dead sockets. Restarting
+			// is the only reliable fix; runLifecycle backoffs 1s and brings it
+			// back before the next keepalive tick.
+			//
+			// But sing-box also adds a host route for the VPS IP so its own
+			// egress bypasses the TUN it creates (e.g. "64.176.229.115 →
+			// 192.168.1.1 IFSCOPE en0"). macOS caches the source-IP association
+			// on that route across DHCP changes — so sing-box restarted alone
+			// still leaves a stale route causing every subsequent dial to write
+			// from the old address and blow up in the same way. Wipe the host
+			// routes for known VPS IPs first; sing-box will re-add them with the
+			// right source on startup.
+			log.Printf("uplink address changed — clearing stale VPS routes, then restarting sing-box")
+			s.flushVPSRoutes()
+			if err := Stop(); err != nil {
+				log.Printf("engine stop failed during uplink recovery: %v", err)
+			}
+			continue // runLifecycle picks up ExitChan and restarts
+		}
 		if now != "" {
 			select {
 			case s.linkPoke <- struct{}{}:
 			default: // a poke is already queued; one re-dial covers both
 			}
+		}
+	}
+}
+
+// flushVPSRoutes deletes system host routes for known VPS IPs that sing-box
+// may have installed to bypass the TUN. macOS caches source-IP associations
+// on these routes across DHCP changes — a stale route will keep pointing at
+// the old source address and cause every subsequent dial to write EADDRNOTAVAIL.
+// It's safe to delete them: sing-box re-adds them on startup, and the deletion
+// is a no-op if the route doesn't exist.
+func (s *Supervisor) flushVPSRoutes() {
+	addrs := map[string]bool{}
+	for _, hp := range []string{s.realityAddr, s.probeAddr} {
+		if hp == "" {
+			continue
+		}
+		host, _, err := net.SplitHostPort(hp)
+		if err != nil || host == "" {
+			continue
+		}
+		addrs[host] = true
+	}
+	for ip := range addrs {
+		isV6 := net.ParseIP(ip) != nil && net.ParseIP(ip).To4() == nil
+		familyArgs := []string{}
+		if isV6 {
+			familyArgs = []string{"-inet6"}
+		}
+		args := append(append([]string{"delete", "-host"}, familyArgs...), ip)
+		if err := exec.Command("/sbin/route", args...).Run(); err != nil {
+			// Route may legitimately not exist (never added, or already gone).
+			// "not in table" is fine; only log other failures.
+			if ee, ok := err.(*exec.ExitError); ok {
+				log.Printf("flushVPSRoutes: route %q not in table (%d) — ok", ip, ee.ExitCode())
+			} else {
+				log.Printf("flushVPSRoutes: route delete %q: %v", ip, err)
+			}
+		} else {
+			log.Printf("flushVPSRoutes: cleared stale host route for %s", ip)
 		}
 	}
 }
