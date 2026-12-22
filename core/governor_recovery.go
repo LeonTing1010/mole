@@ -68,6 +68,13 @@ func loadedKeeperLatency(ctx context.Context, client *http.Client, url string) t
 const (
 	recoveryStep    = 1.35
 	recoveryMinGain = 1.10
+	// recoveryMaxSteps bounds one sample cycle. The rate was declared from a
+	// measurement of an earlier link, and a radio that has since renegotiated
+	// 324 Mbps where it once carried 68 is several rungs short: one step per
+	// cycle left the tunnel throttled for as many cycles as it took, and cycles
+	// are minutes apart. Each step still has to pay for itself, so this is a
+	// bound on a climb that keeps working, not a burst.
+	recoveryMaxSteps = 6
 )
 
 // sampleCycle re-declares the baseline before measuring, so an out-of-band
@@ -86,24 +93,39 @@ func (g *RateGovernor) sampleCycle(measure func() (governorSample, error), setRa
 	}
 	next, changed, why := g.Observe(base.mbps)
 	log.Printf("rate governor: sample ↓%d Mbps delivered %.1f Mbps, loaded %v, next ↓%d (%s)", before, base.mbps, base.loaded, next, why)
-	candidate := g.clamp(int(float64(before)*recoveryStep) + 1)
-	if changed || candidate <= before || base.mbps < float64(before)*govLowRatio || base.loaded <= 0 {
+	if changed {
 		return
 	}
-	if setRate(candidate) {
+	for step := 0; step < recoveryMaxSteps; step++ {
+		// A baseline that is not filling the declaration says nothing about
+		// whether a higher one would, and a baseline without a loaded sample
+		// cannot bound the trial.
+		current := g.Rate()
+		if base.mbps < float64(current)*govLowRatio || base.loaded <= 0 {
+			return
+		}
+		candidate := g.clamp(int(float64(current)*recoveryStep) + 1)
+		if candidate <= current {
+			return
+		}
+		if !setRate(candidate) {
+			log.Printf("rate governor: trial ↓%d Mbps unconfirmed", candidate)
+			log.Printf("rate governor: restore ↓%d Mbps, confirmed=%t", current, setRate(current))
+			return
+		}
 		trial, err := measure()
 		// Require meaningful throughput gain; allow modest RTT jitter at low
 		// latency and at most 25% extra delay on longer paths.
 		limit := base.loaded + max(25*time.Millisecond, base.loaded/4)
 		keep := err == nil && trial.mbps >= base.mbps*recoveryMinGain && trial.loaded > 0 && trial.loaded <= limit
 		log.Printf("rate governor: trial ↓%d Mbps delivered %.1f Mbps, loaded %v (limit %v), baseline %.1f Mbps, keep=%t, error=%v", candidate, trial.mbps, trial.loaded, limit, base.mbps, keep, err)
-		if keep {
-			g.move(candidate, "recovery trial")
+		if !keep {
+			// Even a lost acknowledgement can mean the candidate was applied
+			// remotely, so restore the last rate that was actually measured.
+			log.Printf("rate governor: restore ↓%d Mbps, confirmed=%t", current, setRate(current))
 			return
 		}
-	} else {
-		log.Printf("rate governor: trial ↓%d Mbps unconfirmed", candidate)
+		g.move(candidate, "recovery trial")
+		base = trial
 	}
-	// Even a lost acknowledgement can mean the candidate was applied remotely.
-	log.Printf("rate governor: restore ↓%d Mbps, confirmed=%t", before, setRate(before))
 }

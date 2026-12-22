@@ -1838,6 +1838,7 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 	var trigger realityTuneTrigger
 	ticks := 0
 	network := ""
+	phyRate := 0
 	for {
 		select {
 		case <-ctx.Done():
@@ -1878,10 +1879,18 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 			if gov == nil {
 				continue
 			}
-			if ticks == 1 || ticks%10 == 0 {
-				network = RealityNetworkKey(ctx)
+			// Re-reading the radio costs about a second of CPU, so it happens on a
+			// slow tick rather than every minute. The channel names a network; the
+			// transmit rate says whether that network can still carry what we
+			// declared, which the channel alone cannot express.
+			if ticks == 1 || ticks%tuneRadioTicks == 0 {
+				phy := readWiFiPHY()
+				phyRate = wifiTransmitRate(phy)
+				if ticks == 1 || ticks%tuneNetworkTicks == 0 {
+					network = realityNetworkKey(ctx, phy)
+				}
 			}
-			if !trigger.shouldSample(network, applied == RealityLegTag && s.healthUsable()) {
+			if !trigger.shouldSample(network, applied == RealityLegTag && s.healthUsable(), phyRate, time.Now()) {
 				continue
 			}
 			bytesPerStream := governorStreamBytes(gov.Rate())

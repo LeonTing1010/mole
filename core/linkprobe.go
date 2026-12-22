@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"os/exec"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -226,9 +227,32 @@ func wifiLinkSignature(phy string) string {
 	return ""
 }
 
+// wifiTransmitRate is the radio's own negotiated rate in Mbps, or 0 when the
+// report does not carry one. It is the only number that moves before the
+// tunnel does when the local link renegotiates, which is why the rate governor
+// watches it: a link that just went from 68 to 324 Mbps has room the previous
+// measurement could not have seen.
+func wifiTransmitRate(phy string) int {
+	for _, part := range strings.Split(phy, "; ") {
+		rest, ok := strings.CutPrefix(part, "Transmit Rate:")
+		if !ok {
+			continue
+		}
+		n, err := strconv.Atoi(strings.TrimSpace(rest))
+		if err == nil && n > 0 {
+			return n
+		}
+	}
+	return 0
+}
+
 // RealityNetworkKey identifies a local link for a saved tuning result. LANs
 // frequently reuse the same IP range, so an unknown gateway MAC disables reuse.
 func RealityNetworkKey(parent context.Context) string {
+	return realityNetworkKey(parent, readWiFiPHY())
+}
+
+func realityNetworkKey(parent context.Context, phy string) string {
 	gateway, ifname, err := utils.DefaultGateway()
 	if err != nil || ifname == "" {
 		return ""
@@ -248,5 +272,5 @@ func RealityNetworkKey(parent context.Context) string {
 	if err != nil {
 		return ""
 	}
-	return ifname + "/" + mac.String() + "/" + wifiLinkSignature(readWiFiPHY())
+	return ifname + "/" + mac.String() + "/" + wifiLinkSignature(phy)
 }
