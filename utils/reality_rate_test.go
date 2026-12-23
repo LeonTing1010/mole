@@ -24,3 +24,17 @@ func TestTunedRealityRateMatchesStartupIdentity(t *testing.T) {
 		}
 	}
 }
+
+// Quality/what. Why: a saved rate without a matching radio can be stale at startup.
+func TestTunedRealityRadioMatchesRate(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	if err := WriteTunedRealityLink("node", "net", 35, 102, 300); err != nil {
+		t.Fatal(err)
+	}
+	if rate, phy := ReadTunedRealityLink("node", "net", 35); rate != 102 || phy != 300 {
+		t.Fatal(rate, phy)
+	}
+	if rate, phy := ReadTunedRealityLink("node", "other", 35); rate != 0 || phy != 0 {
+		t.Fatal(rate, phy)
+	}
+}

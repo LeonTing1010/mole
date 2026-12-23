@@ -32,7 +32,8 @@ func TestRealityMultiplexRequiresExplicitCapability(t *testing.T) {
 				MinStreams     int    `json:"min_streams"`
 			}
 			json.Unmarshal(fields["multiplex"], &mux)
-			if !mux.Enabled || mux.Protocol != "smux" || mux.MaxConnections != 8 || mux.MinStreams != 1 {
+			// Why: eight parallel downloads should leave three sessions for short requests.
+			if !mux.Enabled || mux.Protocol != "smux" || mux.MaxConnections != 11 || mux.MinStreams != 1 {
 				t.Fatalf("unexpected native connection pool: %+v", mux)
 			}
 			if o.Flow != "xtls-rprx-vision" || !o.TCPFastOpen || o.TLS.Insecure {

@@ -1890,6 +1890,11 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 					network = realityNetworkKey(ctx, phy)
 				}
 			}
+			if ticks == 1 {
+				if saved, radio := utils.ReadTunedRealityLink(server, network, s.realityRateMbps); saved == gov.Rate() && (radio > 0) == (phyRate > 0) {
+					trigger.resume(network, radio)
+				}
+			}
 			if !trigger.shouldSample(network, applied == RealityLegTag && s.healthUsable(), phyRate, time.Now()) {
 				continue
 			}
@@ -1919,12 +1924,12 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 				}
 				return pushedRate == rate
 			}
-			before := gov.Rate()
-			trigger.recordBaseline(gov.sampleCycle(measure, declare))
+			complete := gov.sampleCycle(phyRate, measure, declare)
+			trigger.recordComparison(complete)
 			apply(generation)
-			if gov.Rate() != before && pushedRate == gov.Rate() && unconfirmed == 0 && network != "" &&
+			if complete && pathStable() && pushedRate == gov.Rate() && unconfirmed == 0 && network != "" &&
 				network == RealityNetworkKey(ctx) {
-				if err := utils.WriteTunedRealityRate(server, network, s.realityRateMbps, gov.Rate()); err != nil {
+				if err := utils.WriteTunedRealityLink(server, network, s.realityRateMbps, gov.Rate(), phyRate); err != nil {
 					log.Printf("rate governor: save confirmed rate: %v", err)
 				}
 			}

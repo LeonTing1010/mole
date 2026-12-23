@@ -208,12 +208,19 @@ confirmed tuning result for the same node, local network and initial setting,
 bounded by the configured peak. A stable connection sends only the normal
 health checks and periodic rule refreshes.
 
-When REALITY first becomes usable, changes local networks, or recovers from an
-unusable state, Mole confirms its current rate and measures one download burst.
-A severe shortfall can lower the rate. Otherwise, a healthy baseline may earn
-one higher-rate trial. The trial needs at least 10% more throughput and a loaded
-keeper reply within the latency allowance. If the trial fails, Mole restores
-the starting rate immediately.
+On a matching network, a saved rate skips the startup download when the
+radio speed is comparable. A new network, a twofold change in Wi-Fi speed
+or recovery after an outage can trigger a fresh comparison. Older Wi-Fi
+cache entries without a radio reading need one refresh.
+
+Each comparison uses one baseline and at most one higher-rate trial, each
+up to 16 MiB. A severe shortfall can lower the rate immediately. On Wi-Fi
+the trial is bounded by half the reported transmit speed, four times the
+current rate and the configured ceiling. Without a radio reading the trial
+uses a 35% step. The trial needs at least 10% more throughput and acceptable
+loaded latency. Mole restores the baseline on rejection and limits an
+accepted rate to 125% of measured payload throughput. An incomplete
+comparison can retry once after eight minutes.
 
 For a known connection, set `reality_down_mbps` to the measured rate and leave
 `reality_rate_auto` off. Direct keeper edits can be overwritten by the daemon.

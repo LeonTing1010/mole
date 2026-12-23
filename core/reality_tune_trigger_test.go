@@ -84,12 +84,34 @@ func TestRealityTuneRetriesIncompleteBaselineOnce(t *testing.T) {
 					t.Fatalf("tick %d: sample=%v want %v", i, got, want)
 				}
 				if got {
-					trigger.recordBaseline(g.sampleCycle(sample, func(int) bool { return failure != "unconfirmed" }))
+					trigger.recordComparison(g.sampleCycle(0, sample, func(int) bool { return failure != "unconfirmed" }))
 				}
 			}
 			if !trigger.shouldSample("new", true, 432, now.Add(3*tuneRateMinGap)) {
 				t.Fatal("network change ignored")
 			}
 		})
+	}
+}
+
+// Quality/what-x-what
+func TestCachedStartupSkipsOnlyMatchingLink(t *testing.T) {
+	// Why: re-opening a known link should not saturate it. A changed link still needs testing.
+	for _, tc := range []struct {
+		network     string
+		saved, live int
+		want        bool
+	}{
+		{"lan", 300, 260, false}, {"lan", 300, 100, true}, {"lan", 100, 300, true}, {"", 300, 300, true}, {"lan", 0, 300, true}, {"lan", 0, 0, false},
+	} {
+		var trigger realityTuneTrigger
+		now := time.Now()
+		trigger.resume(tc.network, tc.saved)
+		if got := trigger.shouldSample(tc.network, true, tc.live, now); got != tc.want {
+			t.Errorf("%+v got %v", tc, got)
+		}
+		if !trigger.shouldSample("changed", true, tc.live, now) {
+			t.Fatal("network change ignored")
+		}
 	}
 }

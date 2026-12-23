@@ -48,7 +48,7 @@ func TestGovernorRecoveryTrial(t *testing.T) {
 				}
 				return tc.trial, nil
 			}
-			g.sampleCycle(measure, set)
+			g.sampleCycle(0, measure, set)
 			if (declared > 73) != tc.wantKeep || g.Rate() != declared || trials == 0 {
 				t.Fatalf("declared=%d desired=%d trials=%d", declared, g.Rate(), trials)
 			}
@@ -106,7 +106,7 @@ func TestGovernorMeasuresLatencyUnderLoad(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
 			got, err := measureGovernor(ctx, &http.Client{Transport: tr}, s.URL, 4)
-			// Why: leave half the eight-session pool free for short requests.
+			// Why: leave connections free for short requests.
 			if downloads.Load() != 4 {
 				t.Fatalf("bulk streams=%d, want 4", downloads.Load())
 			}
@@ -132,7 +132,7 @@ func (r *releaseOnClose) Close() error {
 func TestGovernorConfirmsBaselineBeforeMeasuring(t *testing.T) {
 	g := NewRateGovernor(106, 3, 600)
 	nodeRate := 125
-	g.sampleCycle(func() (governorSample, error) {
+	g.sampleCycle(0, func() (governorSample, error) {
 		if nodeRate != 106 {
 			t.Errorf("measured at %d Mbps, want baseline 106 Mbps", nodeRate)
 		}
@@ -149,7 +149,7 @@ func TestGovernorConfirmsBaselineBeforeMeasuring(t *testing.T) {
 // Quality/what. An unconfirmed baseline cannot produce a rate decision.
 func TestGovernorSkipsUnconfirmedBaseline(t *testing.T) {
 	g := NewRateGovernor(106, 3, 600)
-	g.sampleCycle(func() (governorSample, error) {
+	g.sampleCycle(0, func() (governorSample, error) {
 		t.Error("measured without confirmed pacing")
 		return governorSample{101, 100 * time.Millisecond}, nil
 	}, func(int) bool { return false })
@@ -164,7 +164,7 @@ func TestGovernorSaturationUsesRecoveryTrial(t *testing.T) {
 	g := NewRateGovernor(106, 3, 600)
 	nodeRate := 106
 	tried := false
-	g.sampleCycle(func() (governorSample, error) {
+	g.sampleCycle(0, func() (governorSample, error) {
 		if nodeRate == 106 {
 			return governorSample{101, 100 * time.Millisecond}, nil
 		}
@@ -205,5 +205,49 @@ func TestLoadedMedianNeedsTwoTimelyResponses(t *testing.T) {
 		if got := loadedMedian(tc.a, tc.b, tc.c); got != tc.want {
 			t.Errorf("%+v got %v", tc, got)
 		}
+	}
+}
+
+// Quality/what. A tuning event has a fixed cost even with ample headroom.
+func TestOneComparisonPerLinkChange(t *testing.T) {
+	// Why: repeated upward trials can saturate the connection for a minute.
+	g := NewRateGovernor(35, 3, 600)
+	declared, samples := 35, 0
+	g.sampleCycle(0, func() (governorSample, error) {
+		samples++
+		return governorSample{float64(declared) * 0.9, 100 * time.Millisecond}, nil
+	}, func(r int) bool { declared = r; return true })
+	if samples != 2 || declared <= 35 || g.Rate() != declared {
+		t.Fatalf("samples=%d declared=%d rate=%d", samples, declared, g.Rate())
+	}
+}
+
+// Quality/what. Why: the candidate is a probe, not a safe declaration on its own.
+func TestOneComparisonBoundsRateByDelivery(t *testing.T) {
+	g := NewRateGovernor(35, 3, 600)
+	rate := 35
+	g.sampleCycle(400, func() (governorSample, error) {
+		if rate == 35 {
+			return governorSample{32, 100 * time.Millisecond}, nil
+		}
+		return governorSample{80, 110 * time.Millisecond}, nil
+	}, func(n int) bool { rate = n; return true })
+	if rate != 100 || g.Rate() != 100 {
+		t.Fatal(rate, g.Rate())
+	}
+}
+
+// Safety/what-x-what. Why: losing the final acknowledgement must not cache a speculative rate.
+func TestAdjustedRateNeedsConfirmation(t *testing.T) {
+	g := NewRateGovernor(35, 3, 600)
+	rate := 35
+	complete := g.sampleCycle(400, func() (governorSample, error) {
+		if rate == 35 {
+			return governorSample{32, 100 * time.Millisecond}, nil
+		}
+		return governorSample{80, 110 * time.Millisecond}, nil
+	}, func(n int) bool { rate = n; return n != 100 })
+	if complete || rate != 35 || g.Rate() != 35 {
+		t.Fatal(complete, rate, g.Rate())
 	}
 }

@@ -98,26 +98,36 @@ type tunedRealityRate struct {
 	Network string
 	Seed    int
 	Down    int
+	PHY     int
 }
 
 func ReadTunedRealityRate(node, network string, seed int) int {
+	rate, _ := ReadTunedRealityLink(node, network, seed)
+	return rate
+}
+
+func ReadTunedRealityLink(node, network string, seed int) (int, int) {
 	if network == "" {
-		return 0
+		return 0, 0
 	}
 	data, err := os.ReadFile(filepath.Join(MoleDir(), "tuned-reality-rate.json"))
 	var result tunedRealityRate
 	if err != nil || json.Unmarshal(data, &result) != nil ||
 		result.Node != node || result.Network != network || result.Seed != seed {
-		return 0
+		return 0, 0
 	}
-	return result.Down
+	return result.Down, result.PHY
 }
 
 func WriteTunedRealityRate(node, network string, seed, down int) error {
+	return WriteTunedRealityLink(node, network, seed, down, 0)
+}
+
+func WriteTunedRealityLink(node, network string, seed, down, phy int) error {
 	if network == "" {
 		return nil
 	}
-	data, err := json.Marshal(tunedRealityRate{node, network, seed, down})
+	data, err := json.Marshal(tunedRealityRate{node, network, seed, down, phy})
 	if err != nil {
 		return err
 	}

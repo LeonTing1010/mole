@@ -35,6 +35,14 @@ const (
 	tuneNetworkTicks = 10
 )
 
+// Restore only a verified network. A zero timestamp lets a large change
+// in radio speed since the last session trigger immediate remeasurement.
+func (t *realityTuneTrigger) resume(network string, rate int) {
+	if network != "" {
+		*t = realityTuneTrigger{ready: true, network: network, rate: rate}
+	}
+}
+
 func (t *realityTuneTrigger) shouldSample(network string, ready bool, rate int, now time.Time) bool {
 	if !ready {
 		t.ready = false
@@ -56,6 +64,10 @@ func (t *realityTuneTrigger) shouldSample(network string, ready bool, rate int, 
 	}
 	if t.rate <= 0 {
 		t.rate = rate
+		if t.at.IsZero() {
+			t.at = now
+			return true
+		}
 		return false
 	}
 	if now.Sub(t.at) < tuneRateMinGap {
@@ -70,6 +82,6 @@ func (t *realityTuneTrigger) shouldSample(network string, ready bool, rate int, 
 
 // A transient failure must not consume the only sample on a new link.
 // Reuse the radio gap and allow just one extra download per event.
-func (t *realityTuneTrigger) recordBaseline(valid bool) {
+func (t *realityTuneTrigger) recordComparison(valid bool) {
 	t.retryPending = !valid && !t.retried
 }

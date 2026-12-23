@@ -38,7 +38,7 @@ func TestRateGovernorHoldsInsideTheBand(t *testing.T) {
 func TestRateGovernorRespectsBounds(t *testing.T) {
 	g := NewRateGovernor(39, 3, 40)
 	nodeRate := 39
-	g.sampleCycle(func() (governorSample, error) {
+	g.sampleCycle(0, func() (governorSample, error) {
 		throughput := 32.0
 		if nodeRate == 40 {
 			throughput = 36

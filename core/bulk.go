@@ -14,7 +14,7 @@ import (
 // requesting bytesPerStream bytes, and returns the aggregate throughput in
 // Mbps.
 //
-// The concurrency is the point: mole's traffic rides smux with 8 connections,
+// The concurrency is the point: mole's traffic rides a shared smux pool,
 // and single-stream and 8-stream optima regularly disagree on real paths. A
 // single-stream probe would report a healthy number on a path that collapses
 // under the actual workload, which is how gain scanning used to pick wrong.
