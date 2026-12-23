@@ -6,42 +6,68 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptrace"
+	"slices"
 	"sync"
 	"time"
 )
 
 type governorSample struct {
 	mbps   float64
-	loaded time.Duration // zero when the short request did not complete during bulk
+	loaded time.Duration // zero without two valid responses during bulk
 }
 
-// Cap the eight-stream probe at 32 MiB, or about eight seconds of data at
+// Cap the four-stream probe at 16 MiB, or about four seconds of data at
 // the declared rate on slow links.
 func governorStreamBytes(rate int) int {
 	return min(4<<20, max(1, rate)*125000)
 }
 
-// Time a one-byte keeper response on the same leg after bulk starts receiving.
-// A late or failed response cannot qualify an upward trial.
+// Missing responses rank after every valid measurement. With just two
+// completions, use the slower one. A lone fast response cannot justify a climb.
+func loadedMedian(a, b, c time.Duration) time.Duration {
+	samples := []time.Duration{a, b, c}
+	slices.Sort(samples)
+	if samples[1] == 0 {
+		return 0
+	}
+	if samples[0] == 0 {
+		return samples[2]
+	}
+	return samples[1]
+}
+
+// Stagger short requests within the same download. A stuck stream must
+// not prevent the other two from starting before the bulk finishes.
 func measureGovernor(ctx context.Context, client *http.Client, url string, bytesPerStream int) (governorSample, error) {
 	probeCtx, stopProbe := context.WithCancel(ctx)
 	defer stopProbe()
 	started := make(chan struct{})
 	var once sync.Once
 	bulkCtx := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotFirstResponseByte: func() { once.Do(func() { close(started) }) }})
-	latency := make(chan time.Duration, 1)
-	go func() {
-		select {
-		case <-probeCtx.Done():
-			latency <- 0
-			return
-		case <-started:
-		}
-		latency <- loadedKeeperLatency(probeCtx, client, url)
-	}()
-	speed, err := bulkConcurrent(bulkCtx, client, url, 8, bytesPerStream)
+	latency := make(chan time.Duration, 3)
+	for i := range 3 {
+		go func() {
+			select {
+			case <-probeCtx.Done():
+				latency <- 0
+				return
+			case <-started:
+			}
+			if i > 0 {
+				select {
+				case <-probeCtx.Done():
+					latency <- 0
+					return
+				case <-time.After(time.Duration(i) * 100 * time.Millisecond):
+				}
+			}
+			latency <- loadedKeeperLatency(probeCtx, client, url)
+		}()
+	}
+	// Leave room in the eight-session smux pool for three probes and user traffic.
+	speed, err := bulkConcurrent(bulkCtx, client, url, 4, bytesPerStream)
 	stopProbe()
-	return governorSample{speed, <-latency}, err
+	return governorSample{speed, loadedMedian(<-latency, <-latency, <-latency)}, err
 }
 
 func loadedKeeperLatency(ctx context.Context, client *http.Client, url string) time.Duration {

@@ -7,7 +7,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
-	"sync"
+
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -57,44 +58,62 @@ func TestGovernorRecoveryTrial(t *testing.T) {
 
 // Quality/what. Even the minimum rate needs a payload deliverable before timeout.
 func TestGovernorPayloadFitsSlowRungs(t *testing.T) {
-	if governorStreamBytes(73) != 4<<20 || 8*governorStreamBytes(3) > 3*125000*8 {
+	if governorStreamBytes(73) != 4<<20 || 4*governorStreamBytes(3) > 3*125000*4 {
 		t.Fatal("probe budget does not fit its rate")
 	}
 }
 
 // Quality/what-x-what. The short request must complete while bulk is in flight.
 func TestGovernorMeasuresLatencyUnderLoad(t *testing.T) {
-	release := make(chan struct{})
-	var once sync.Once
-	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		n, _ := strconv.Atoi(r.URL.Query().Get("bytes"))
-		w.Header().Set("Content-Length", strconv.Itoa(n))
-		if n == 1 {
-			io.WriteString(w, "x")
-			return
-		}
-		w.WriteHeader(200)
-		w.(http.Flusher).Flush()
-		select {
-		case <-release:
-		case <-r.Context().Done():
-			return
-		}
-		io.WriteString(w, "abcd")
-	}))
-	defer s.Close()
-	tr := bulkSpeedTransport(func(r *http.Request) (*http.Response, error) {
-		resp, err := http.DefaultTransport.RoundTrip(r)
-		if r.URL.Query().Get("bytes") == "1" && err == nil {
-			resp.Body = &releaseOnClose{resp.Body, func() { once.Do(func() { close(release) }) }}
-		}
-		return resp, err
-	})
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	got, err := measureGovernor(ctx, &http.Client{Transport: tr}, s.URL, 4)
-	if err != nil || got.mbps <= 0 || got.loaded <= 0 {
-		t.Fatalf("sample=%+v error=%v", got, err)
+	for _, failFirst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("firstFailure=%v", failFirst), func(t *testing.T) {
+			// Why: one lost response should not invalidate the other two.
+			release := make(chan struct{})
+			var finished, downloads, probes atomic.Int32
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n, _ := strconv.Atoi(r.URL.Query().Get("bytes"))
+				w.Header().Set("Content-Length", strconv.Itoa(n))
+				if n == 1 {
+					if failFirst && probes.Add(1) == 1 {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
+					io.WriteString(w, "x")
+					return
+				}
+				downloads.Add(1)
+				w.WriteHeader(200)
+				w.(http.Flusher).Flush()
+				select {
+				case <-release:
+				case <-r.Context().Done():
+					return
+				}
+				io.WriteString(w, "abcd")
+			}))
+			defer s.Close()
+			tr := bulkSpeedTransport(func(r *http.Request) (*http.Response, error) {
+				resp, err := http.DefaultTransport.RoundTrip(r)
+				if r.URL.Query().Get("bytes") == "1" && err == nil {
+					resp.Body = &releaseOnClose{resp.Body, func() {
+						if finished.Add(1) == 3 {
+							close(release)
+						}
+					}}
+				}
+				return resp, err
+			})
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			got, err := measureGovernor(ctx, &http.Client{Transport: tr}, s.URL, 4)
+			// Why: leave half the eight-session pool free for short requests.
+			if downloads.Load() != 4 {
+				t.Fatalf("bulk streams=%d, want 4", downloads.Load())
+			}
+			if err != nil || got.mbps <= 0 || got.loaded <= 0 {
+				t.Fatalf("sample=%+v error=%v", got, err)
+			}
+		})
 	}
 }
 
@@ -174,5 +193,17 @@ func TestLoadedKeeperLatencyRejectsRedirect(t *testing.T) {
 	defer cancel()
 	if delay := loadedKeeperLatency(ctx, source.Client(), source.URL); delay != 0 {
 		t.Fatalf("redirect qualified as loaded latency: %v", delay)
+	}
+}
+
+// Quality/what
+func TestLoadedMedianNeedsTwoTimelyResponses(t *testing.T) {
+	// Why: one fast response alone cannot establish that a higher rate is safe.
+	for _, tc := range []struct{ a, b, c, want time.Duration }{
+		{1, 0, 0, 0}, {0, 0, 0, 0}, {0, 10, 30, 30}, {12, 500, 11, 12}, {400, 12, 500, 400},
+	} {
+		if got := loadedMedian(tc.a, tc.b, tc.c); got != tc.want {
+			t.Errorf("%+v got %v", tc, got)
+		}
 	}
 }
