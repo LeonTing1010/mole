@@ -1920,7 +1920,7 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 				return pushedRate == rate
 			}
 			before := gov.Rate()
-			gov.sampleCycle(measure, declare)
+			trigger.recordBaseline(gov.sampleCycle(measure, declare))
 			apply(generation)
 			if gov.Rate() != before && pushedRate == gov.Rate() && unconfirmed == 0 && network != "" &&
 				network == RealityNetworkKey(ctx) {

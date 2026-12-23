@@ -13,10 +13,11 @@ import "time"
 // declares that verdict for the rest of the session — so a link that improved
 // stays throttled, and a link that degraded keeps being flooded.
 type realityTuneTrigger struct {
-	network string
-	ready   bool
-	rate    int
-	at      time.Time
+	network               string
+	ready                 bool
+	rate                  int
+	at                    time.Time
+	retryPending, retried bool
 }
 
 const (
@@ -40,10 +41,16 @@ func (t *realityTuneTrigger) shouldSample(network string, ready bool, rate int, 
 		return false
 	}
 	if !t.ready || t.network != network {
-		t.ready, t.network, t.rate, t.at = true, network, rate, now
+		*t = realityTuneTrigger{ready: true, network: network, rate: rate, at: now}
 		return true
 	}
-	t.ready = true
+	if t.retryPending && now.Sub(t.at) >= tuneRateMinGap {
+		t.retryPending, t.retried, t.at = false, true, now
+		if rate > 0 {
+			t.rate = rate
+		}
+		return true
+	}
 	if rate <= 0 {
 		return false
 	}
@@ -55,8 +62,14 @@ func (t *realityTuneTrigger) shouldSample(network string, ready bool, rate int, 
 		return false
 	}
 	if rate >= t.rate*tuneRateStep || rate*tuneRateStep <= t.rate {
-		t.rate, t.at = rate, now
+		t.rate, t.at, t.retried = rate, now, false
 		return true
 	}
 	return false
+}
+
+// A transient failure must not consume the only sample on a new link.
+// Reuse the radio gap and allow just one extra download per event.
+func (t *realityTuneTrigger) recordBaseline(valid bool) {
+	t.retryPending = !valid && !t.retried
 }

@@ -1,6 +1,7 @@
 package core
 
 import (
+	"io"
 	"testing"
 	"time"
 )
@@ -56,5 +57,39 @@ func TestRealityTuneSamplesWhenTheRadioRenegotiates(t *testing.T) {
 	now = now.Add(time.Minute)
 	if trigger.shouldSample("lan", true, 400, now) {
 		t.Fatal("a second sample inside the minimum gap must wait")
+	}
+}
+
+// Quality/what-x-what
+func TestRealityTuneRetriesIncompleteBaselineOnce(t *testing.T) {
+	// Why: a failed sample on a better link must not strand the previous low rate.
+	for _, failure := range []string{"unconfirmed", "bulk", "latency", "valid"} {
+		t.Run(failure, func(t *testing.T) {
+			var trigger realityTuneTrigger
+			now := time.Unix(0, 0)
+			g := NewRateGovernor(15, 3, 15)
+			sample := func() (governorSample, error) {
+				if failure == "bulk" {
+					return governorSample{}, io.ErrUnexpectedEOF
+				}
+				if failure == "latency" {
+					return governorSample{mbps: 14}, nil
+				}
+				return governorSample{14, 100 * time.Millisecond}, nil
+			}
+			for i, want := range []bool{true, false, failure != "valid", false, false} {
+				at := now.Add(time.Duration(i) * tuneRateMinGap / 2)
+				got := trigger.shouldSample("5GHz", true, 432, at)
+				if got != want {
+					t.Fatalf("tick %d: sample=%v want %v", i, got, want)
+				}
+				if got {
+					trigger.recordBaseline(g.sampleCycle(sample, func(int) bool { return failure != "unconfirmed" }))
+				}
+			}
+			if !trigger.shouldSample("new", true, 432, now.Add(3*tuneRateMinGap)) {
+				t.Fatal("network change ignored")
+			}
+		})
 	}
 }

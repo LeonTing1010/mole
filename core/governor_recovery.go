@@ -77,41 +77,44 @@ const (
 	recoveryMaxSteps = 6
 )
 
-// sampleCycle re-declares the baseline before measuring, so an out-of-band
-// rate change cannot be mistaken for saturation at a lower cached rate.
+// sampleCycle reports whether the baseline was complete. It re-declares
+// the rate so an external change cannot look like saturation.
 // A failed upward trial restores that baseline in the same tick.
-func (g *RateGovernor) sampleCycle(measure func() (governorSample, error), setRate func(int) bool) {
+func (g *RateGovernor) sampleCycle(measure func() (governorSample, error), setRate func(int) bool) bool {
 	before := g.Rate()
 	if !setRate(before) {
 		log.Printf("rate governor: hold ↓%d Mbps; baseline rate unconfirmed", before)
-		return
+		return false
 	}
 	base, err := measure()
 	if err != nil {
 		log.Printf("rate governor: hold ↓%d Mbps; baseline probe failed: %v", before, err)
-		return
+		return false
 	}
 	next, changed, why := g.Observe(base.mbps)
 	log.Printf("rate governor: sample ↓%d Mbps delivered %.1f Mbps, loaded %v, next ↓%d (%s)", before, base.mbps, base.loaded, next, why)
+	if base.loaded <= 0 || base.mbps <= 0 {
+		return false
+	}
 	if changed {
-		return
+		return true
 	}
 	for step := 0; step < recoveryMaxSteps; step++ {
 		// A baseline that is not filling the declaration says nothing about
 		// whether a higher one would, and a baseline without a loaded sample
 		// cannot bound the trial.
 		current := g.Rate()
-		if base.mbps < float64(current)*govLowRatio || base.loaded <= 0 {
-			return
+		if base.mbps < float64(current)*govLowRatio {
+			return true
 		}
 		candidate := g.clamp(int(float64(current)*recoveryStep) + 1)
 		if candidate <= current {
-			return
+			return true
 		}
 		if !setRate(candidate) {
 			log.Printf("rate governor: trial ↓%d Mbps unconfirmed", candidate)
 			log.Printf("rate governor: restore ↓%d Mbps, confirmed=%t", current, setRate(current))
-			return
+			return true
 		}
 		trial, err := measure()
 		// Require meaningful throughput gain; allow modest RTT jitter at low
@@ -123,9 +126,10 @@ func (g *RateGovernor) sampleCycle(measure func() (governorSample, error), setRa
 			// Even a lost acknowledgement can mean the candidate was applied
 			// remotely, so restore the last rate that was actually measured.
 			log.Printf("rate governor: restore ↓%d Mbps, confirmed=%t", current, setRate(current))
-			return
+			return true
 		}
 		g.move(candidate, "recovery trial")
 		base = trial
 	}
+	return true
 }
