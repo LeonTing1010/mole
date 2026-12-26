@@ -112,11 +112,11 @@ func (g *RateGovernor) sampleCycle(phy int, measure func() (governorSample, erro
 	}
 	next, changed, why := g.Observe(base.mbps)
 	log.Printf("rate governor: sample ↓%d Mbps delivered %.1f Mbps, loaded %v, next ↓%d (%s)", before, base.mbps, base.loaded, next, why)
-	if base.loaded <= 0 || base.mbps <= 0 {
+	// A collapse warrants immediate relief, but the reduced rate itself
+	// has not been measured. Give it the same single delayed check as an
+	// incomplete trial instead of caching it for the lifetime of this link.
+	if changed || base.loaded <= 0 || base.mbps <= 0 {
 		return false
-	}
-	if changed {
-		return true
 	}
 	if base.mbps < float64(before)*govLowRatio {
 		return true

@@ -38,3 +38,16 @@ func TestTunedRealityRadioMatchesRate(t *testing.T) {
 		t.Fatal(rate, phy)
 	}
 }
+
+func TestProvisionalCutSeedsRestartWithoutSuppressingComparison(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	if err := SaveRealityRate("node", "net", 35, 6, 100, true); err != nil {
+		t.Fatal(err)
+	}
+	if rate := ReadTunedRealityRate("node", "net", 35); rate != 6 {
+		t.Fatalf("lost safe starting rate: %d", rate)
+	}
+	if rate, _ := ReadTunedRealityLink("node", "net", 35); rate != 0 {
+		t.Fatalf("unmeasured cut skipped recheck: %d", rate)
+	}
+}

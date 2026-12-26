@@ -94,29 +94,39 @@ func WriteTunedCeiling(server string, seed, down int) error {
 }
 
 type tunedRealityRate struct {
-	Node    string
-	Network string
-	Seed    int
-	Down    int
-	PHY     int
+	Node       string
+	Network    string
+	Seed       int
+	Down       int
+	PHY        int
+	NeedsCheck bool `json:",omitempty"`
 }
 
 func ReadTunedRealityRate(node, network string, seed int) int {
-	rate, _ := ReadTunedRealityLink(node, network, seed)
-	return rate
+	return readRealityRate(node, network, seed).Down
 }
 
+// Only a measured rate can skip a comparison. A provisional cut can still
+// seed preflight so restarting does not reinstate an overloaded rate.
 func ReadTunedRealityLink(node, network string, seed int) (int, int) {
-	if network == "" {
+	result := readRealityRate(node, network, seed)
+	if result.NeedsCheck {
 		return 0, 0
+	}
+	return result.Down, result.PHY
+}
+
+func readRealityRate(node, network string, seed int) tunedRealityRate {
+	if network == "" {
+		return tunedRealityRate{}
 	}
 	data, err := os.ReadFile(filepath.Join(MoleDir(), "tuned-reality-rate.json"))
 	var result tunedRealityRate
 	if err != nil || json.Unmarshal(data, &result) != nil ||
 		result.Node != node || result.Network != network || result.Seed != seed {
-		return 0, 0
+		return tunedRealityRate{}
 	}
-	return result.Down, result.PHY
+	return result
 }
 
 func WriteTunedRealityRate(node, network string, seed, down int) error {
@@ -124,10 +134,14 @@ func WriteTunedRealityRate(node, network string, seed, down int) error {
 }
 
 func WriteTunedRealityLink(node, network string, seed, down, phy int) error {
+	return SaveRealityRate(node, network, seed, down, phy, false)
+}
+
+func SaveRealityRate(node, network string, seed, down, phy int, needsCheck bool) error {
 	if network == "" {
 		return nil
 	}
-	data, err := json.Marshal(tunedRealityRate{node, network, seed, down, phy})
+	data, err := json.Marshal(tunedRealityRate{node, network, seed, down, phy, needsCheck})
 	if err != nil {
 		return err
 	}

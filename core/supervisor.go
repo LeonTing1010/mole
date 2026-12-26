@@ -1836,9 +1836,8 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 	// Poll for a radio change only in opt-in mode. Stable links do not
 	// generate background bulk traffic.
 	var trigger realityTuneTrigger
-	ticks := 0
-	network := ""
-	phyRate := 0
+	var lastPoll time.Time
+	var polledLink uint64
 	for {
 		select {
 		case <-ctx.Done():
@@ -1875,34 +1874,38 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 			if healLinkGeneration != s.linkGeneration.Load() {
 				heal = previousHeal
 			}
-			ticks++
 			if gov == nil {
 				continue
 			}
-			// Re-reading the radio costs about a second of CPU, so it happens on a
-			// slow tick rather than every minute. The channel names a network; the
-			// transmit rate says whether that network can still carry what we
-			// declared, which the channel alone cannot express.
-			if ticks == 1 || ticks%tuneRadioTicks == 0 {
-				phy := readWiFiPHY()
-				phyRate = wifiTransmitRate(phy)
-				if ticks == 1 || ticks%tuneNetworkTicks == 0 {
-					network = realityNetworkKey(ctx, phy)
-				}
+			if applied != RealityLegTag || !s.healthUsable() {
+				trigger.ready = false
+				continue
 			}
-			if ticks == 1 {
+			link := s.linkGeneration.Load()
+			if polledLink == link && !trigger.pollDue(lastPoll, time.Now()) {
+				continue
+			}
+			generation := s.probeGeneration.Load()
+			phy := readWiFiPHY(ctx)
+			network := realityNetworkKey(ctx, phy)
+			phyRate := wifiTransmitRate(phy)
+			if ctx.Err() != nil || generation != s.probeGeneration.Load() || !s.healthUsable() {
+				continue
+			}
+			if lastPoll.IsZero() {
 				if saved, radio := utils.ReadTunedRealityLink(server, network, s.realityRateMbps); saved == gov.Rate() && (radio > 0) == (phyRate > 0) {
 					trigger.resume(network, radio)
 				}
 			}
-			if !trigger.shouldSample(network, applied == RealityLegTag && s.healthUsable(), phyRate, time.Now()) {
+			polledLink, lastPoll = link, time.Now()
+			if !trigger.shouldSample(network, true, phyRate, lastPoll) {
 				continue
 			}
 			bytesPerStream := governorStreamBytes(gov.Rate())
 			client := &http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
-			generation := s.probeGeneration.Load()
 			pathStable := func() bool {
-				return ctx.Err() == nil && generation == s.probeGeneration.Load() && s.healthUsable()
+				return ctx.Err() == nil && generation == s.probeGeneration.Load() &&
+					utils.ReadLeg() != utils.LegHy2 && !s.onFallback() && s.healthUsable()
 			}
 			measure := func() (governorSample, error) {
 				if !pathStable() {
@@ -1924,12 +1927,14 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 				}
 				return pushedRate == rate
 			}
+			before := gov.Rate()
 			complete := gov.sampleCycle(phyRate, measure, declare)
 			trigger.recordComparison(complete)
 			apply(generation)
-			if complete && pathStable() && pushedRate == gov.Rate() && unconfirmed == 0 && network != "" &&
-				network == RealityNetworkKey(ctx) {
-				if err := utils.WriteTunedRealityLink(server, network, s.realityRateMbps, gov.Rate(), phyRate); err != nil {
+			reduced := gov.Rate() < before
+			if (complete || reduced) && pushedRate == gov.Rate() && unconfirmed == 0 && network != "" &&
+				network == RealityNetworkKey(ctx) && pathStable() {
+				if err := utils.SaveRealityRate(server, network, s.realityRateMbps, gov.Rate(), phyRate, reduced); err != nil {
 					log.Printf("rate governor: save confirmed rate: %v", err)
 				}
 			}

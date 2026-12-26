@@ -28,12 +28,16 @@ const (
 	tuneRateStep = 2
 	// tuneRateMinGap stops the rate trigger from chaining: a sample applies
 	// load, load moves the rate, and a new sample would follow immediately.
-	tuneRateMinGap = 8 * time.Minute
-	// tuneRadioTicks is the minute tick on which the radio report is read, and
-	// tuneNetworkTicks the slower one on which it becomes a network key.
-	tuneRadioTicks   = 5
-	tuneNetworkTicks = 10
+	tuneRateMinGap    = 8 * time.Minute
+	tuneRadioInterval = 5 * time.Minute
 )
+
+// Never launch a trial from a minutes-old radio reading. Check sooner on
+// recovery or when a single retry comes due between routine polls.
+func (t *realityTuneTrigger) pollDue(last, now time.Time) bool {
+	return !t.ready || now.Sub(last) >= tuneRadioInterval ||
+		t.retryPending && now.Sub(t.at) >= tuneRateMinGap
+}
 
 // Restore only a verified network. A zero timestamp lets a large change
 // in radio speed since the last session trigger immediate remeasurement.

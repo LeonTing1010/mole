@@ -115,3 +115,59 @@ func TestCachedStartupSkipsOnlyMatchingLink(t *testing.T) {
 		}
 	}
 }
+
+// A collapse establishes that the old rate failed. The new lower declaration
+// is still unmeasured and must not become a permanent startup cache hit.
+func TestRealityCutGetsOneBoundedRecoveryCheck(t *testing.T) {
+	for _, recovered := range []bool{true, false} {
+		var trigger realityTuneTrigger
+		now := time.Unix(0, 0)
+		g := NewRateGovernor(10, 3, 600)
+		rate := g.Rate()
+		measure := func() (governorSample, error) {
+			speed := 4.6
+			if rate != 10 {
+				speed = 1
+				if recovered {
+					speed = float64(rate) * 0.9
+				}
+			}
+			return governorSample{speed, 120 * time.Millisecond}, nil
+		}
+		for i, want := range []bool{true, false, true, false, false} {
+			at := now.Add(time.Duration(i) * tuneRateMinGap / 2)
+			if got := trigger.shouldSample("lan", true, 100, at); got != want {
+				t.Fatalf("recovered=%t tick=%d: sample=%v want %v", recovered, i, got, want)
+			}
+			if want {
+				complete := g.sampleCycle(100, measure, func(r int) bool { rate = r; return true })
+				trigger.recordComparison(complete)
+				if i == 0 && (complete || g.Rate() != 6) {
+					t.Fatalf("unverified cut cached or lost: complete=%t rate=%d", complete, g.Rate())
+				}
+			}
+		}
+		if (g.Rate() > 6) != recovered {
+			t.Fatalf("recovered=%t, rate=%d", recovered, g.Rate())
+		}
+	}
+}
+
+func TestRealityRetryRefreshesRadioBeforeTryingHigherRate(t *testing.T) {
+	now := time.Now()
+	var trigger realityTuneTrigger
+	trigger.shouldSample("lan", true, 100, now)
+	trigger.recordComparison(false)
+	last := now.Add(tuneRadioInterval)
+	due := now.Add(tuneRateMinGap)
+	if trigger.pollDue(last, due.Add(-time.Second)) || !trigger.pollDue(last, due) {
+		t.Fatal("retry must acquire a fresh radio reading when the gap elapses")
+	}
+	if !trigger.shouldSample("lan", true, 20, due) || trigger.rate != 20 {
+		t.Fatal("retry retained previous radio speed")
+	}
+	trigger.recordComparison(false)
+	if trigger.pollDue(due, due.Add(time.Minute)) {
+		t.Fatal("another retry was scheduled")
+	}
+}
