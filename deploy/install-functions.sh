@@ -17,15 +17,19 @@ mole_download() {
   echo "verified download failed" >&2
   return 1
 }
-mole_install_hy2() {
-  local arch digest tmp
+mole_download_hy2() {
+  local arch digest
   case $(uname -m) in
     x86_64) arch=amd64; digest=907ba8c9693edb104b20582681fb7dc15639d5b64a9cbb616a7b539190a86691 ;;
     aarch64) arch=arm64; digest=a68a61a84452ca250ce0368202521965ca9cc9d801a404f1dc9008ac6cf677a7 ;;
     *) echo "unsupported server architecture" >&2; return 1 ;;
   esac
+  mole_download "https://github.com/HyNetworks/hysteria/releases/download/app/v2.13.0/hysteria-linux-$arch" "$digest" "$1"
+}
+mole_install_hy2() {
+  local tmp
   tmp=$(mktemp)
-  mole_download "https://github.com/HyNetworks/hysteria/releases/download/app/v2.13.0/hysteria-linux-$arch" "$digest" "$tmp"
+  mole_download_hy2 "$tmp"
   install -m 755 "$tmp" /usr/local/bin/hysteria
   rm -f "$tmp"
   # The independent installers may both create service accounts. Serialize only
@@ -90,15 +94,19 @@ mole_configure_pending() {
     case "$status" in 124|137) return "$status" ;; esac
   fi
 }
-mole_install_singbox() {
-  local arch digest tmp attempt
+mole_download_singbox() {
+  local arch digest
   case $(uname -m) in
     x86_64) arch=amd64; digest=4e9b8809aed0e3ac78ad14fa3a0af533402425d736f0cc9dc75b1c03d381b614 ;;
     aarch64) arch=arm64; digest=8f52525d84ff0f4fd2cec4bb12ed330590fc741ea5250fe7cfc94ae1f1069ac2 ;;
     *) echo "unsupported server architecture" >&2; return 1 ;;
   esac
+  mole_download "https://github.com/SagerNet/sing-box/releases/download/v1.14.4/sing-box_1.14.4_linux_$arch.deb" "$digest" "$1"
+}
+mole_install_singbox() {
+  local tmp attempt
   tmp=$(mktemp --suffix=.deb)
-  mole_download "https://github.com/SagerNet/sing-box/releases/download/v1.14.4/sing-box_1.14.4_linux_$arch.deb" "$digest" "$tmp"
+  mole_download_singbox "$tmp"
   for attempt in 1 2 3; do
     mole_wait_dpkg
     mole_configure_pending

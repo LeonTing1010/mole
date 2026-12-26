@@ -14,10 +14,17 @@
 FROM debian:bookworm-slim AS builder
 
 ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get -qqy install curl ca-certificates
 COPY install-functions.sh /tmp/mole-install-functions.sh
-RUN apt-get update && apt-get -qqy install curl ca-certificates python3 psmisc && \
-    mkdir -p /etc/systemd/system && \
-    bash -c 'source /tmp/mole-install-functions.sh; mole_install_engines'
+
+# Containers run the executables directly. Extract the verified package
+# without running its systemd post-install hooks in the build stage.
+FROM builder AS singbox
+RUN bash -c 'source /tmp/mole-install-functions.sh; mole_download_singbox /tmp/sing-box.deb' && \
+    dpkg-deb -x /tmp/sing-box.deb /tmp/package
+
+FROM builder AS hy2
+RUN bash -c 'source /tmp/mole-install-functions.sh; mole_download_hy2 /tmp/hysteria'
 
 FROM debian:bookworm-slim
 
@@ -26,8 +33,8 @@ RUN apt-get update && apt-get -qqy install python3 ca-certificates openssl iprou
     rm -rf /var/lib/apt/lists/* && \
     mkdir -p /etc/sing-box /etc/hysteria /etc/mole /var/log/mole
 
-COPY --from=builder /usr/bin/sing-box /usr/local/bin/sing-box
-COPY --from=builder /usr/local/bin/hysteria /usr/local/bin/hysteria
+COPY --from=singbox /tmp/package/usr/bin/sing-box /usr/local/bin/sing-box
+COPY --from=hy2 /tmp/hysteria /usr/local/bin/hysteria
 COPY brutal-keeper.py /usr/local/bin/mole-brutal-keeper
 COPY configure.py /usr/local/bin/mole-configure
 COPY entrypoint.sh /usr/local/bin/mole-entrypoint
