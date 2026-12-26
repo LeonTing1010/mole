@@ -114,3 +114,17 @@ mole_install_singbox() {
   echo "sing-box package configuration incomplete" >&2
   return 1
 }
+
+# Downloads can overlap. Only dpkg and account creation need the shared lock.
+# Wait for both installers, even when one fails, before releasing the boot lock.
+mole_install_engines() {
+  local tcp_pid udp_pid tcp_rc=0 udp_rc=0
+  mole_install_singbox & tcp_pid=$!
+  mole_install_hy2 & udp_pid=$!
+  wait "$tcp_pid" || tcp_rc=$?
+  wait "$udp_pid" || udp_rc=$?
+  if (( tcp_rc || udp_rc )); then
+    echo "engine installation failed: sing-box=$tcp_rc hysteria=$udp_rc" >&2
+    return 1
+  fi
+}

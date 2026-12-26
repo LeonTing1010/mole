@@ -13,6 +13,53 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 
 class DeploymentContract(unittest.TestCase):
+    def test_engine_installers_overlap_and_propagate_failure(self):
+        script = r"""
+source "$1"
+failed=$2
+leg() {
+    touch "$1.entered"
+    for attempt in {1..100}; do
+        test ! -e "$2.entered" || break
+        sleep .02
+    done
+    test -e "$2.entered"
+    test "$failed" != "$1"
+    touch "$1.done"
+}
+mole_install_singbox() { leg tcp udp; }
+mole_install_hy2() { leg udp tcp; }
+mole_install_engines
+"""
+        for failed in ('', 'tcp', 'udp'):
+            with self.subTest(failed=failed), tempfile.TemporaryDirectory() as root:
+                result = subprocess.run(['bash', '-c', script, 'test', ROOT / 'deploy/install-functions.sh', failed],
+                                        cwd=root, capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, int(bool(failed)), result.stderr)
+                completed = {p.stem for p in pathlib.Path(root).glob('*.done')}
+                self.assertEqual(completed, {'tcp', 'udp'} - {failed})
+
+    def test_bootstrap_requires_each_service_to_be_active(self):
+        # systemctl is-active succeeds if any of its arguments is active.
+        stub = r"""
+set -eu
+inactive=$1
+systemctl() {
+    [[ $1 = is-active ]] || return 0
+    shift 2
+    for service in "$@"; do
+        [[ $service = "$inactive" ]] || return 0
+    done
+    return 3
+}
+"""
+        checks = (ROOT / 'deploy/bootstrap.sh').read_text().split('systemctl daemon-reload', 1)[1]
+        for inactive in ('', 'mole-brutal-keeper', 'sing-box', 'hysteria-server'):
+            with self.subTest(inactive=inactive):
+                result = subprocess.run(['bash', '-c', stub + checks, 'test', inactive], capture_output=True, timeout=3)
+                self.assertEqual(result.returncode, int(bool(inactive)), result.stderr)
+                self.assertEqual(b'mole services active' in result.stdout, not inactive)
+
     # Why: Docker and CLI must expose exactly the same keeper protocol and bytes.
     def test_keeper_bulk_delivers_binary_payload(self):
         tree = ast.parse((ROOT / 'deploy/brutal-keeper.py').read_text())

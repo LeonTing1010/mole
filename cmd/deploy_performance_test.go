@@ -121,13 +121,13 @@ exec /bin/date "$@"
 	rid := &realityIdentity{UUID: "test-user", PrivateKey: "test-key", ShortID: "aabb", Dest: "www.apple.com"}
 	script := dualBootScript("test-password", 443, 80, id, rid)
 	script = sandboxBootPrerequisites(script)
+	script = strings.ReplaceAll(script, brutalKeeperSnippet(80), "\n: # optional optimization sandbox\n")
 	script = strings.ReplaceAll(script, nodeInstallFunctions, `
 set -euo pipefail
 mole_run(){ "$@"; }
 mole_install_hy2(){ "$MOLE_TEST_ROOT/bin/install-leg" hy2; }
 mole_install_singbox(){ "$MOLE_TEST_ROOT/bin/install-leg" reality; }
 `)
-	script = strings.ReplaceAll(script, brutalKeeperSnippet(80), "\n: # optional optimization sandbox\n")
 	script = strings.NewReplacer("/usr/local/lib", root+"/usr/local/lib", "/etc/", root+"/etc/", "/var/log/", root+"/var/log/", "/root/", root+"/root/").Replace(script)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -156,6 +156,6 @@ func TestTuningFailurePreservesProtocolReadiness(t *testing.T) {
 // These sandboxes exercise independent protocol startup after prerequisites.
 // Prerequisite failure, lock exclusion and deadline behavior have separate tests.
 func sandboxBootPrerequisites(script string) string {
-	script = strings.ReplaceAll(script, nodeBootPrereq, "\nexport MOLE_INSTALL_DEADLINE=$(($(date +%s)+300))\n")
+	script = strings.ReplaceAll(script, nodeBootPrereq, nodeInstallFunctions+"\nexport MOLE_INSTALL_DEADLINE=$(($(date +%s)+300))\n")
 	return strings.ReplaceAll(script, nodeInstallLock, "\n")
 }

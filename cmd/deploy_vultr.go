@@ -441,7 +441,7 @@ func hy2ServerSnippet(password string, port int, id *serverIdentity) string {
 # can still run independently, and the node keeps SSH access either way. One
 # broken leg should cost one leg, not the machine.
 (
-%s
+set -euo pipefail
 echo "mole stage hy2 installing $(date -Is)"
 mole_install_hy2
 install -d -m 755 /etc/hysteria
@@ -505,18 +505,17 @@ mole_run systemctl is-active --quiet hysteria-server
 echo "mole stage hy2 service_active $(date -Is)"
 # Trim Ubuntu cloud-image fat. Every VPS ships with a pile of services that a
 # forwarder never needs — daemons that probe modems, schedule disk IO,
-# subscribe to telemetry, or update packages unattended. Disabling them after
+# subscribe to telemetry, or poll unused hardware. Disabling them after
 # the tunnel is up removes ~50MB of steady-state RSS and, more importantly,
 # prevents them from CPU-spiking during apt runs or probe storms that would
 # otherwise steal cycles from hy2. The list is conservative (only services
 # Vultr instances have been observed running) and everything is "|| true" so a
 # missing binary never aborts the boot script.
-mole_run systemctl disable --now snapd snapd.socket snapd.seeded.service unattended-upgrades ModemManager multipathd open-iscsi iscsid apport apport-gather thermald vgauth ubuntu-advantage ua-reboot-cmds pollinate console-setup.service keyboard-setup.service getty@tty1.service sysstat rsyslog cron secureboot-db.service 2>/dev/null || true
+mole_run systemctl disable --now snapd snapd.socket snapd.seeded.service ModemManager multipathd open-iscsi iscsid apport apport-gather thermald vgauth ubuntu-advantage ua-reboot-cmds pollinate console-setup.service keyboard-setup.service getty@tty1.service sysstat rsyslog cron secureboot-db.service 2>/dev/null || true
 )
 if ! systemctl is-active --quiet hysteria-server 2>/dev/null; then
   echo "HY2 LEG NOT RUNNING: hysteria-server is not active. SSH access and the REALITY segment are unaffected; run 'mole server repair' to reinstall it." >&2
 fi`,
-		nodeInstallFunctions,
 		strings.TrimSpace(id.CertPEM),
 		strings.TrimSpace(id.KeyPEM),
 		port, password, id.ObfsPassword,
@@ -635,7 +634,7 @@ func realityServerSnippet(port, downMbps int, id *realityIdentity) string {
 # failure here must not abort the rest of the boot script; when it stands alone,
 # the SSH key is already installed. Either way the machine stays reachable.
 (
-%s
+set -euo pipefail
 echo "mole stage reality installing $(date -Is)"
 mole_install_singbox
 install -d -m 755 /etc/sing-box
@@ -681,7 +680,6 @@ if ! systemctl is-active --quiet sing-box 2>/dev/null; then
   echo "REALITY LEG NOT RUNNING: sing-box is not active. The hysteria2 leg and SSH access are unaffected; run 'mole server repair' to reinstall it." >&2
 fi
 `,
-		nodeInstallFunctions,
 		port, id.UUID, id.Dest, id.Dest, id.PrivateKey, id.ShortID,
 		port, port, brutalKeeperSnippet(downMbps))
 }

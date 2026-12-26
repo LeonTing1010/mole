@@ -17,7 +17,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 COPY install-functions.sh /tmp/mole-install-functions.sh
 RUN apt-get update && apt-get -qqy install curl ca-certificates python3 psmisc && \
     mkdir -p /etc/systemd/system && \
-    bash -c 'source /tmp/mole-install-functions.sh; mole_install_singbox; mole_install_hy2'
+    bash -c 'source /tmp/mole-install-functions.sh; mole_install_engines'
 
 FROM debian:bookworm-slim
 

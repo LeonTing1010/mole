@@ -12,3 +12,8 @@ var BrutalKeeper string
 //
 //go:embed install-functions.sh
 var InstallFunctions string
+
+// InstallBrutal is shared by CLI deployments, cloud-init and manual installs.
+//
+//go:embed install-brutal.sh
+var InstallBrutal string
