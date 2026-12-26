@@ -251,3 +251,18 @@ func TestAdjustedRateNeedsConfirmation(t *testing.T) {
 		t.Fatal(complete, rate, g.Rate())
 	}
 }
+
+// The transmit PHY can be much lower than measured receive throughput.
+func TestGovernorAsymmetricRadioStillTestsOneSmallStep(t *testing.T) {
+	for _, low := range []int{8, 34, 47} {
+		g := NewRateGovernor(23, 3, 600)
+		declared, samples := 0, 0
+		complete := g.sampleCycle(low, func() (governorSample, error) {
+			samples++
+			return governorSample{float64(declared) * 0.91, 100 * time.Millisecond}, nil
+		}, func(n int) bool { declared = n; return true })
+		if !complete || samples != 2 || declared != 32 || g.Rate() != 32 {
+			t.Fatalf("tx=%d: samples=%d rate=%d confirmed=%d", low, samples, g.Rate(), declared)
+		}
+	}
+}

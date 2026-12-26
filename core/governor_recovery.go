@@ -121,12 +121,10 @@ func (g *RateGovernor) sampleCycle(phy int, measure func() (governorSample, erro
 	if base.mbps < float64(before)*govLowRatio {
 		return true
 	}
-	// Probe once. Wi-Fi transmit speed bounds a tentative jump, never
-	// establishes download capacity. Keep the old step without radio data.
-	candidate := int(float64(before)*recoveryStep) + 1
-	if phy > 0 {
-		candidate = min(phy/2, 4*before)
-	}
+	// The transmit PHY can justify a larger trial, but it cannot cap the
+	// receive path. A healthy baseline always earns the ordinary small step.
+	step := int(float64(before)*recoveryStep) + 1
+	candidate := max(step, min(phy/2, 4*before))
 	candidate = g.clamp(candidate)
 	if candidate <= before {
 		return true
