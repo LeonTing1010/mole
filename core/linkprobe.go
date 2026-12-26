@@ -97,38 +97,47 @@ func echoGateway(gw, ifname string, timeout time.Duration) (time.Duration, error
 	}
 	defer syscall.Close(fd)
 	if ifname != "" {
-		if ifi, ierr := net.InterfaceByName(ifname); ierr == nil {
-			_ = syscall.SetsockoptInt(fd, syscall.IPPROTO_IP, ipBoundIf, ifi.Index)
+		ifi, err := net.InterfaceByName(ifname)
+		if err != nil {
+			return 0, err
+		}
+		if err := syscall.SetsockoptInt(fd, syscall.IPPROTO_IP, ipBoundIf, ifi.Index); err != nil {
+			return 0, fmt.Errorf("bind gateway probe to %s: %w", ifname, err)
 		}
 	}
-	tv := syscall.NsecToTimeval(timeout.Nanoseconds())
-	_ = syscall.SetsockoptTimeval(fd, syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &tv)
-
-	id := uint16(time.Now().UnixNano() & 0xffff)
-	seq := uint16(time.Now().UnixNano() >> 16 & 0xffff)
+	stamp := uint64(time.Now().UnixNano())
+	id, seq := uint16(stamp), uint16(stamp>>16)
 	pkt := make([]byte, 8+16)
 	pkt[0] = 8 // echo request
 	binary.BigEndian.PutUint16(pkt[4:6], id)
 	binary.BigEndian.PutUint16(pkt[6:8], seq)
-	binary.BigEndian.PutUint64(pkt[8:16], uint64(time.Now().UnixNano()))
+	binary.BigEndian.PutUint64(pkt[8:16], stamp)
 	binary.BigEndian.PutUint16(pkt[2:4], icmpChecksum(pkt))
 
 	sa := &syscall.SockaddrInet4{}
 	copy(sa.Addr[:], dst)
 	start := time.Now()
 	if err := syscall.Sendto(fd, pkt, 0, sa); err != nil {
-		// "No route to host" on the send is the ARP for the gateway failing:
-		// the radio is associated but the first hop is not answering. That is
-		// a lost echo, not a broken socket — seen 2026-09-05 on four
-		// consecutive sends during an otherwise ordinary minute.
+		// On macOS a datagram send can report no route while the system
+		// ping on the very same interface still works. No packet left the
+		// socket. Confirm the loss within the original time budget.
 		if errors.Is(err, syscall.EHOSTUNREACH) || errors.Is(err, syscall.ENETUNREACH) {
-			return 0, errEchoTimeout
+			return pingGateway(dst.String(), ifname, timeout-time.Since(start))
 		}
 		return 0, fmt.Errorf("icmp send: %w", err)
 	}
 	buf := make([]byte, 1500)
 	deadline := start.Add(timeout)
 	for {
+		// An unrelated ICMP packet must not restart the receive budget.
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return 0, errEchoTimeout
+		}
+		tv := syscall.NsecToTimeval(remaining.Nanoseconds())
+		if err := syscall.SetsockoptTimeval(fd, syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &tv); err != nil {
+			return 0, fmt.Errorf("set gateway probe timeout: %w", err)
+		}
 		n, _, err := syscall.Recvfrom(fd, buf, 0)
 		if err != nil {
 			if errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EWOULDBLOCK) {
@@ -150,10 +159,40 @@ func echoGateway(gw, ifname string, timeout time.Duration) (time.Duration, error
 			// only the sequence is matched.
 			return time.Since(start), nil
 		}
-		if time.Now().After(deadline) {
+	}
+}
+
+// Only a rejected send gets a second opinion. A sent but unanswered echo
+// is already a measurement and must never be retried to mask packet loss.
+func pingGateway(gw, ifname string, remaining time.Duration) (time.Duration, error) {
+	if remaining < time.Millisecond || ifname == "" {
+		return 0, errEchoTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), remaining)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "/sbin/ping", "-n", "-q", "-c", "1", "-b", ifname, "-W", strconv.FormatInt(remaining.Milliseconds(), 10), gw)
+	cmd.Env = []string{"LC_ALL=C"}
+	out, err := cmd.Output()
+	if err != nil {
+		if ctx.Err() != nil || cmd.ProcessState != nil && cmd.ProcessState.ExitCode() == 2 {
 			return 0, errEchoTimeout
 		}
+		return 0, fmt.Errorf("gateway ping: %w", err)
 	}
+	return pingRTT(string(out))
+}
+
+// With one reply, the minimum is the packet RTT. Process startup time
+// would skew the local-link median under CPU load.
+func pingRTT(output string) (time.Duration, error) {
+	_, summary, ok := strings.Cut(output, "min/avg/max/stddev = ")
+	value, _, found := strings.Cut(summary, "/")
+	if ok && found {
+		if rtt, err := time.ParseDuration(value + "ms"); err == nil && rtt >= 0 {
+			return rtt, nil
+		}
+	}
+	return 0, fmt.Errorf("gateway ping returned no RTT")
 }
 
 var errEchoTimeout = errors.New("no echo reply within budget")

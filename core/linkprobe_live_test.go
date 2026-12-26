@@ -35,3 +35,18 @@ func TestEchoGatewayLive(t *testing.T) {
 	}
 	t.Logf("gateway %s via %s: %d/4 answered, worst %s", gw, ifn, ok, worst)
 }
+
+func TestGatewayPingUsesOnlyReportedWireTime(t *testing.T) {
+	rtt, err := pingRTT("1 packets transmitted, 1 packets received, 0.0% packet loss\nround-trip min/avg/max/stddev = 3.126/3.126/3.126/nan ms\n")
+	if err != nil || rtt != 3126*time.Microsecond {
+		t.Fatalf("RTT %v err %v", rtt, err)
+	}
+	for _, reply := range []string{"", "100.0% packet loss", "round-trip min/avg/max/stddev = broken/0/0/0 ms"} {
+		if _, err := pingRTT(reply); err == nil {
+			t.Errorf("accepted %q", reply)
+		}
+	}
+	if _, err := pingGateway("127.0.0.1", "lo0", 0); !isEchoTimeout(err) {
+		t.Fatal("expired budget did not stop the fallback")
+	}
+}

@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"context"
 	"fmt"
 	"os/exec"
 	"strings"
@@ -14,8 +15,12 @@ import (
 // 192.168.1.1, a phone hotspot is 192.168.43.1, and the 2026-08-17 session
 // spent its first measurements pinging the wrong one.
 func DefaultGateway() (gateway, ifname string, err error) {
-	cmd := exec.Command("/sbin/route", "-n", "get", "default")
-	out, err := runWithin(cmd, 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "/sbin/route", "-n", "get", "default").Output()
+	if ctx.Err() != nil {
+		return "", "", fmt.Errorf("route get default: %w", ctx.Err())
+	}
 	if err != nil {
 		return "", "", fmt.Errorf("route get default: %w", err)
 	}
@@ -38,22 +43,3 @@ func DefaultGateway() (gateway, ifname string, err error) {
 }
 
 // runWithin runs cmd and kills it past the budget.
-func runWithin(cmd *exec.Cmd, budget time.Duration) ([]byte, error) {
-	done := make(chan struct{})
-	var out []byte
-	var err error
-	go func() {
-		out, err = cmd.Output()
-		close(done)
-	}()
-	select {
-	case <-done:
-		return out, err
-	case <-time.After(budget):
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-		}
-		<-done
-		return nil, fmt.Errorf("%s: timed out after %s", cmd.Path, budget)
-	}
-}
