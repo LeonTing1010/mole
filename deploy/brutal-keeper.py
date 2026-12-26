@@ -9,7 +9,7 @@ GAIN_FILE = os.environ.get("MOLE_BRUTAL_GAIN_FILE", "/etc/mole-brutal-gain")
 PROC_RULES = "/proc/net/tcp_brutal/rules"
 PORT = int(os.environ.get("MOLE_BRUTAL_PORT", 8098))
 LISTEN = "127.0.0.1"
-LEG_PORT = 443
+LEG_PORT = int(os.environ.get("MOLE_REALITY_PORT", 443))
 BLOCK = os.urandom(1 << 20)  # 1 MiB of incompressible bytes, repeated for /bulk
 DEFAULT_MBPS = max(1, int(os.environ.get("MOLE_DEFAULT_MBPS", "100")))
 DEFAULT_GAIN = max(5, min(80, int(os.environ.get("MOLE_DEFAULT_GAIN", "20"))))  # 2.0x window (Brutal INIT_CWND_GAIN). 2026-11-10 A/B on good IPs showed
@@ -156,7 +156,6 @@ def loop():
         except Exception:
             pass
         time.sleep(3)
-
 
 
 class H(http.server.BaseHTTPRequestHandler):

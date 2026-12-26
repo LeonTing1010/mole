@@ -27,7 +27,7 @@ import (
 // reasons; the cloud firewall admits UDP/443 and TCP/443 only). Hence the
 // keeper below: a loopback-only service on the node that
 //
-//   - adds the rule for every peer currently established on TCP/443 — the
+//   - adds the rule for every peer currently established on the REALITY port — the
 //     node's own socket table is the one place the client's address is
 //     already known — at the current rate, every few seconds;
 //   - accepts the rate IN-BAND: the client fetches
@@ -43,7 +43,7 @@ import (
 // default rate. No shebang, no `set -e` of its own: the module install can
 // fail on a kernel without headers, and that must not take the REALITY
 // server down with it — the leg then simply runs BBR, as it did before.
-func brutalKeeperSnippet(defaultMbps int) string {
+func brutalKeeperSnippet(defaultMbps, port int) string {
 	return fmt.Sprintf(`
 # ---- TCP Brutal for the REALITY leg (see cmd/brutal.go) ----
 export DEBIAN_FRONTEND=noninteractive
@@ -58,6 +58,7 @@ Description=mole: TCP Brutal rule keeper and in-band rate endpoint for the REALI
 After=network-online.target
 
 [Service]
+Environment=MOLE_REALITY_PORT=%d
 ExecStart=/usr/bin/python3 /usr/local/bin/mole-brutal-keeper
 Restart=always
 RestartSec=2
@@ -90,7 +91,7 @@ if ! systemctl enable mole-brutal-keeper || ! systemctl restart mole-brutal-keep
   echo "Brutal keeper unavailable; REALITY transport remains active" >&2
 fi
 systemctl start --no-block mole-brutal-install || echo "Optional Brutal installer could not start" >&2
-`, defaultMbps, brutalKeeperPy, nodeInstallFunctions, nodeassets.InstallBrutal)
+`, defaultMbps, brutalKeeperPy, port, nodeInstallFunctions, nodeassets.InstallBrutal)
 }
 
 // The keeper uses the node's standard Python runtime.

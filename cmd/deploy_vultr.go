@@ -681,5 +681,5 @@ if ! systemctl is-active --quiet sing-box 2>/dev/null; then
 fi
 `,
 		port, id.UUID, id.Dest, id.Dest, id.PrivateKey, id.ShortID,
-		port, port, brutalKeeperSnippet(downMbps))
+		port, port, brutalKeeperSnippet(downMbps, port))
 }

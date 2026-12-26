@@ -150,18 +150,21 @@ func TestKeeperPacesNativeIPv6AndMappedIPv4(t *testing.T) {
 		t.Fatal(err)
 	}
 	script := `
-import runpy,sys,types
+import os,runpy,sys,types
+os.environ["MOLE_REALITY_PORT"]="9443"
 m=runpy.run_path(sys.argv[1]);g=m['apply'].__globals__;calls=[]
-rows='''0 0 192.0.2.1:443 198.51.100.4:34567
-0 0 [2001:db8::1]:443 [2001:db8::20]:34568
-0 0 [::ffff:192.0.2.1]:443 [::ffff:198.51.100.4]:34569
-0 0 2001:db8::1:443 2001:db8::21:34570
-0 0 192.0.2.1:443 999.1.2.3:99
-0 0 [::]:443 [::]:12
-0 0 [::]:443 [2001:db8::22]:bad
+rows='''0 0 192.0.2.1:9443 198.51.100.4:34567
+0 0 [2001:db8::1]:9443 [2001:db8::20]:34568
+0 0 [::ffff:192.0.2.1]:9443 [::ffff:198.51.100.4]:34569
+0 0 2001:db8::1:9443 2001:db8::21:34570
+0 0 192.0.2.1:9443 999.1.2.3:99
+0 0 [::]:9443 [::]:12
+0 0 [::]:9443 [2001:db8::22]:bad
 '''
 def run(args,**kwargs):
- if args[0]=='ss':return types.SimpleNamespace(stdout=rows,returncode=0)
+ if args[0]=='ss':
+    assert args[-1] == '( sport = :9443 )', args
+    return types.SimpleNamespace(stdout=rows,returncode=0)
  raise AssertionError(args)
 calls=[]
 class FakeProc:

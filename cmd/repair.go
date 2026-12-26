@@ -293,7 +293,7 @@ sing-box check -c /etc/sing-box/config.json
 mole_run systemctl enable --now sing-box
 mole_run systemctl restart sing-box
 mole_run systemctl is-active --quiet sing-box
-` + brutalKeeperSnippet(srv.DownMbps)
+` + brutalKeeperSnippet(srv.DownMbps, port)
 	}
 	return plan, nil
 }

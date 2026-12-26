@@ -147,7 +147,7 @@ func repairSandbox(t *testing.T) string {
 
 func sandboxRepairScript(root, script string) string {
 	script = strings.ReplaceAll(script, nodeNetworkTuning, "\n: # optional tuning has its own sandbox tests\n")
-	script = strings.ReplaceAll(script, brutalKeeperSnippet(0), "\n: # optional keeper has its own contract tests\n")
+	script = strings.ReplaceAll(script, brutalKeeperSnippet(0, 443), "\n: # optional keeper has its own contract tests\n")
 	script = strings.ReplaceAll(script, nodeInstallFunctions, `set -euo pipefail
 mole_run(){ "$@"; }
 mole_install_hy2(){ touch "$MOLE_TEST_ROOT/installed-hy2"; }
