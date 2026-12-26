@@ -19,7 +19,7 @@ export VULTR_API_KEY=...
 mole server deploy --name mole-tokyo --region nrt --plan vc2-1c-2gb
 
 # 4. Connect your laptop — auto-tunes Brutal gain on first up
-mole server use mole-tokyo
+mole use mole-tokyo
 mole up --tune-on-start
 
 # (opt) re-tune anytime after VPS reboot or IP change
@@ -29,13 +29,13 @@ mole server tune
 That's it. ~3 minutes. The VPS runs sing-box v1.14.4 + hysteria2 v2.13.0 +
 tcp-brutal v2.0.1 (gracefully falls back to BBR if your VPS lacks kernel headers).
 Your client tunnel is self-healing — REALITY leg dies → auto failover to hy2 →
-REALITY comes back → auto switch back. Brutal pacing auto-adjusts every tick.
+REALITY comes back → auto switch back. Automatic rate tuning is opt-in.
 
 ## Deploying a server without the mole CLI
 
 If you already have a VPS and just want to seed it with mole, use one of the
-paths below. **Both produce a working sing-box + hy2 + Brutal keeper on port
-443, and emit `/etc/mole/config.json` with the two client URIs.**
+paths below. The default listeners use TCP and UDP port 443. The keeper
+listens on loopback port 8098. Client links are in `/etc/mole/config.json`.
 
 ### Path 1: cloud-init (Vultr / Hetzner / DO — **recommended**)
 
@@ -64,8 +64,10 @@ mole server import 'vless://...' --name mole-reality
 mole up
 ```
 
-Cloud-init and Docker share their config generator. All three deployment paths
-share the same keeper and verified engine installers. After editing deployment assets, regenerate it with
+Cloud-init and the manual installer download both engines concurrently and
+check each service before reporting success. Docker extracts the same verified
+binaries without running systemd installation hooks. All paths share the
+keeper implementation. After editing deployment assets, regenerate cloud-init with
 `python3 scripts/render-cloud-init.py > deploy/cloud-init.yaml`.
 
 Everything — sing-box, hy2, Brutal DKMS, Brutal keeper, self-signed cert,
@@ -113,7 +115,6 @@ mole server adopt <instance-id> --password <hy2> # adopt a Vultr instance
 mole server import <uri>        # import a hysteria2:// or REALITY vless:// link
 mole server link [name]         # print vless:// link for other clients
 mole server tune [name]         # auto-scan Brutal cwnd_gain (alias: gain-tune)
-                                # 8-concurrent 8MB bulk — picks best for REAL workload
 ```
 
 ---
@@ -122,12 +123,11 @@ mole server tune [name]         # auto-scan Brutal cwnd_gain (alias: gain-tune)
 
 ### Dual-leg transport with automatic failover
 
-A mole VPS runs two transports on the same port: **REALITY (VLESS + XRay TLS
-reality)** and **Hysteria2**. The client defaults to REALITY (TCP, masquerades
-as legitimate HTTPS); if REALITY fails three spaced fresh-dial checks AND an
-out-of-tunnel HTTPS probe confirms path death, the supervisor fails over to
-hy2 — zero reconnect, zero TUN tear-down, zero outage in the tunnel. When
-REALITY recovers it auto-switches back.
+On dual-transport nodes, startup checks REALITY (TCP) and Hysteria2 (UDP)
+in parallel. Each protocol can use a different address family. The client
+keeps the configured IPv4 preference and cancels the IPv6 probe as soon
+as IPv4 succeeds. Direct routes for node addresses cover individual hosts
+(`/32` for IPv4 and `/128` for IPv6).
 
 ```bash
 mole leg auto        # REALITY primary, hy2 fallback (default)
@@ -163,30 +163,28 @@ changes.
 
 ### TCP Brutal congestion control
 
-Both legs use [tcp-brutal](https://github.com/apernet/tcp-brutal) v2.0.1 — a
-kernel-level congestion control that paces every TCP toward your client at a
-declared rate. Measured +24–60% throughput on lossy CN→US paths vs BBR, and
-*prevents the flood collapse* where a congested REALITY leg buffers 1000+
-packets and the tunnel hangs.
+On the REALITY path the optional [tcp-brutal](https://github.com/apernet/tcp-brutal)
+kernel module paces TCP traffic to the client. The keeper tracks peers on
+the configured REALITY port. Hysteria2 uses its own QUIC congestion control.
 
 ```bash
 mole ceiling              # show current rung + auto profile
 mole ceiling 40           # pin to 40 Mbps (no reconnect — Clash API call)
 mole ceiling auto         # back to time-of-day schedule
 
-mole server tune [name]    # scan gain ∈ {10,15,20,25} with 8-concurrent 8MB
-                          # bulk at each; writes best gain to servers.json
-                          # AND applies live to the keeper immediately
-mole up --tune-on-start   # auto-tune on first up (when brutal_gain==0)
+mole server tune [name]   # compare TCP window gains on the running dual-transport node
+mole up --tune-on-start   # tune on first up when brutal_gain is unset
 ```
 
-`BrutalGain` is per-IP — the same rung works differently on different transit
-paths. `mole server tune` (alias: `gain-tune`) is the only way to pick the right one.
-Measured on a good Vultr IP, default gain=20 (aggressive) was 2× faster than
-gain=15; on a TransitWireless IP, gain=10 was 3× the concurrent throughput of
-gain=20.
+The gain sweep tests 10, 15, 20, 25 and 30 using eight parallel streams.
+Each sample carries six seconds of data at the initial pacing rate, capped
+at 64 MiB. The payload stays constant throughout the sweep. If the two best
+results are within 15%, three alternating rounds compare their medians.
+The manual command verifies the selected gain with one more download before
+saving it. A failed sweep attempts to restore the original gain. The rate
+governor waits for an active sweep to finish before probing again.
 
-### The declared rate is not adaptive — unless you ask it to be
+### Automatic REALITY rate tuning
 
 TCP Brutal paces at exactly the rate it is told and never probes for more. That
 is why it beats BBR on long, lossy paths: no slow-start climb, and path loss is
@@ -219,8 +217,10 @@ the trial is bounded by half the reported transmit speed, four times the
 current rate and the configured ceiling. Without a radio reading the trial
 uses a 35% step. The trial needs at least 10% more throughput and acceptable
 loaded latency. Mole restores the baseline on rejection and limits an
-accepted rate to 125% of measured payload throughput. An incomplete
-comparison can retry once after eight minutes.
+accepted rate to 125% of measured payload throughput. A severe reduction or
+incomplete comparison allows one retry after eight minutes with a fresh
+link reading. Until measured, the reduced rate can seed the next startup
+but cannot suppress the next comparison.
 
 For a known connection, set `reality_down_mbps` to the measured rate and leave
 `reality_rate_auto` off. Direct keeper edits can be overwritten by the daemon.
@@ -230,16 +230,16 @@ fixed pin.
 
 ### Self-healing supervisor
 
-Once `mole up` the daemon runs a scheduler that:
+The daemon checks the active route and reconciles it with the selected profile.
 
 | Tick | Checks | Action |
 |---|---|---|
-| 1 min | Health and ENOBUFS flood counter | descend after sustained flooding; raise one rung after 15 clean minutes; hold on local-link failure or a dark path |
-| 10 min | REALITY Brutal keeper still responding? | re-push rate; 3 unconfirmed → `brutalUnpaced` flag |
-| Continuous | REALITY leg health | 3 fails → auto failover to hy2; 3 succeeds → return to primary |
+| 1 min | Health and ENOBUFS flood counter | Step down after sustained flooding and up after 15 clean minutes. Hold during local link failures and path outages. |
+| 10 min or rate change | REALITY pacing | Refresh the rate and flag unpaced operation after two unconfirmed updates. |
+| Continuous | Fresh connections and keepalives | Check the alternate path before switching new flows. |
+| Engine restart | Selector and pacing | Reapply the current settings and request a fresh keepalive. |
 
-Everything is reflected in `mole status`. Nothing auto-destroys your VPS —
-destroy is a lid-close option, a CLI command, or a reconcile action.
+Use `mole status` to check the active path, pacing and lid-close policy.
 
 ### CN-direct routing by default
 
