@@ -310,7 +310,7 @@ func NewSupervisor(configPath, serverName string, opts SupervisorOpts) *Supervis
 }
 
 // Run blocks, starting sing-box and the probe loop until Stop() is called.
-// Returns when both goroutines have exited.
+// Returns once all workers have exited.
 func (s *Supervisor) Run(ctx context.Context) error {
 	defer close(s.doneCh)
 	if err := Start(s.configPath); err != nil {
@@ -1849,8 +1849,16 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 				}
 				return pushedRate == rate
 			}
+			// Do not compete with a gain sweep or mistake its extra load
+			// for a drop in link capacity. Recheck on the next tick.
+			lock, err := TryRealityTune()
+			if err != nil {
+				trigger.ready = false
+				continue
+			}
 			before := gov.Rate()
 			complete := gov.sampleCycle(phyRate, measure, declare)
+			lock.Close()
 			trigger.recordComparison(complete)
 			apply(generation)
 			reduced := gov.Rate() < before

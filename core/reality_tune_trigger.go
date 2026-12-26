@@ -1,6 +1,30 @@
 package core
 
-import "time"
+import (
+	"os"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	"github.com/LeonTing1010/mole/utils"
+)
+
+// TryRealityTune gives a rate comparison or gain sweep exclusive use of
+// the local measurement path. The CLI and daemon run in separate processes.
+// Closing the returned file releases the lock, including after a crash.
+func TryRealityTune() (*os.File, error) {
+	path := filepath.Join(utils.MoleDir(), "reality-tune.lock")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		return nil, err
+	}
+	utils.ChownToMoleDirOwner(path)
+	return f, nil
+}
 
 // A steady link needs only the normal health checks. A ready transition, a
 // changed radio channel, or a radio that has renegotiated its own rate by a

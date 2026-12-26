@@ -14,6 +14,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"syscall"
 	"time"
 
@@ -427,51 +428,35 @@ func runDaemon() error {
 	// keeps the copies sing-box already loaded.
 	go refreshStaleCachesAfterTunnel(ctx)
 
-	// Optional: auto-tune Brutal cwnd_gain on fresh nodes.
-	// Only runs when --tune-on-start is set AND the node has no recorded gain
-	// (brutal_gain == 0). Best-effort — any failure (keeper still building,
-	// tunnel not ready) is silently ignored so it never blocks startup.
+	// The optional sweep runs off the startup path and waits for pacing
+	// confirmation before changing anything on a fresh node.
+	var tune sync.WaitGroup
+	tuneCtx, stopTune := context.WithCancel(ctx)
 	if tuneOnStart && srv.BrutalGain == 0 {
-		go func() {
-			kurl := fmt.Sprintf("http://127.0.0.1:%d", core.BrutalKeeperPort)
-			deadline := time.Now().Add(30 * time.Second)
-			for time.Now().Before(deadline) {
-				resp, err := http.Get(kurl + "/health")
-				if err == nil {
-					resp.Body.Close()
-					break
-				}
-				time.Sleep(500 * time.Millisecond)
-			}
-			bestGain, bestMbps, _, _, err := scanAndPickGain(kurl)
+		tune.Go(func() {
+			url := fmt.Sprintf("http://127.0.0.1:%d", core.BrutalKeeperPort)
+			result, err := tuneGain(tuneCtx, url, srv, true)
 			if err != nil {
 				log.Printf("auto-tune skipped: %v", err)
 				return
 			}
-			if err := changeServer(srv.InstanceID, srv.Name, func(s *Server) {
-				s.BrutalGain = bestGain
-			}); err != nil {
-				log.Printf("auto-tune: write servers.json failed: %v", err)
-				return
-			}
-			if err := pushKeeperGain(kurl, bestGain); err != nil {
-				log.Printf("auto-tune: Brutal gain=%d saved; live application unconfirmed: %v", bestGain, err)
-				return
-			}
-			log.Printf("auto-tune: Brutal gain=%d (%.1f Mbps) saved and acknowledged by keeper", bestGain, bestMbps)
-		}()
+			log.Printf("auto-tune: Brutal gain=%d (%.1f Mbps) saved and acknowledged by keeper", result.best, result.mbps)
+		})
 	}
 
 	select {
 	case sig := <-sigChan:
 		fmt.Printf("received %s, stopping\n", sig)
 	case err := <-runErr:
-		if err != nil {
-			return err
-		}
-		return nil
+		stopTune()
+		tune.Wait()
+		return err
 	}
 
+	// Give an interrupted sweep a chance to restore the node's gain
+	// while the local forwarder is still running.
+	stopTune()
+	tune.Wait()
 	sup.Stop()
 	cancel()
 	select {

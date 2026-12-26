@@ -19,13 +19,13 @@ import (
 // single-stream probe would report a healthy number on a path that collapses
 // under the actual workload, which is how gain scanning used to pick wrong.
 func BulkConcurrent(baseURL string, n, bytesPerStream int) (float64, error) {
-	// Bound the complete exchange and use fresh streams through the local forwarder.
-	client := &http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
-	return bulkConcurrentWithClient(client, baseURL, n, bytesPerStream)
+	return BulkConcurrentContext(context.Background(), baseURL, n, bytesPerStream)
 }
 
-func bulkConcurrentWithClient(client *http.Client, baseURL string, n, bytesPerStream int) (float64, error) {
-	return bulkConcurrent(context.Background(), client, baseURL, n, bytesPerStream)
+// BulkConcurrentContext stops all streams as soon as the caller cancels.
+func BulkConcurrentContext(ctx context.Context, baseURL string, n, bytesPerStream int) (float64, error) {
+	client := &http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
+	return bulkConcurrent(ctx, client, baseURL, n, bytesPerStream)
 }
 
 func bulkConcurrent(ctx context.Context, client *http.Client, baseURL string, n, bytesPerStream int) (float64, error) {
@@ -49,11 +49,9 @@ func bulkConcurrent(ctx context.Context, client *http.Client, baseURL string, n,
 	if err != nil {
 		return 0, err
 	}
-	wg.Add(n)
 	start := time.Now()
 	for range n {
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			resp, err := measurementClient.Do(req.Clone(ctx))
 			if err != nil {
 				fail()
@@ -68,7 +66,7 @@ func bulkConcurrent(ctx context.Context, client *http.Client, baseURL string, n,
 			if readErr != nil || received != int64(bytesPerStream) {
 				fail()
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	elapsed := time.Since(start).Seconds()

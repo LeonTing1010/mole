@@ -171,3 +171,23 @@ func TestRealityRetryRefreshesRadioBeforeTryingHigherRate(t *testing.T) {
 		t.Fatal("another retry was scheduled")
 	}
 }
+
+func TestRealityTuneExcludesOverlappingMeasurements(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	lock, err := TryRealityTune()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if other, err := TryRealityTune(); err == nil {
+		other.Close()
+		t.Error("two tuning operations can alter the same pacing rule")
+	}
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	lock, err = TryRealityTune()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock.Close()
+}

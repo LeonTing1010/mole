@@ -22,8 +22,8 @@ import (
 // the confirmation has to be able to come back false.
 
 func TestBrutalReplyIsParsedByKey(t *testing.T) {
-	res := parseBrutalReply("rate=65\napplied=1\npeers=2\ndetail=whatever it said\nfuture-key=ignored\n")
-	if res.Rate != 65 || res.Applied != 1 || res.Peers != 2 {
+	res, err := parseBrutalReply("rate=65\napplied=1\npeers=2\ndetail=whatever it said\nfuture-key=ignored\n")
+	if err != nil || res.Rate != 65 || res.Applied != 1 || res.Peers != 2 {
 		t.Fatalf("got %+v", res)
 	}
 	if res.Detail != "whatever it said" {
@@ -168,5 +168,30 @@ func TestLegProbeAcceptsReachabilityWithoutPacing(t *testing.T) {
 	n, _ := strconv.Atoi(port)
 	if _, err := LegProbe(n, 1000); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestKeeperGainRequiresAnUnambiguousDirectReply(t *testing.T) {
+	for _, mode := range []string{"redirect", "wrong gain", "duplicate", "unapplied", "missing"} {
+		t.Run(mode, func(t *testing.T) {
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if mode == "redirect" && r.URL.Path == "/gain" {
+					http.Redirect(w, r, "/other", 302)
+					return
+				}
+				fields := map[string]string{
+					"redirect":   "gain=10\napplied=1",
+					"wrong gain": "gain=15\napplied=1",
+					"duplicate":  "gain=20\ngain=10\napplied=1",
+					"unapplied":  "gain=10\napplied=0",
+					"missing":    "applied=1",
+				}
+				w.Write([]byte("rate=17\npeers=1\n" + fields[mode] + "\n"))
+			}))
+			defer s.Close()
+			if _, err := KeeperGain(t.Context(), s.URL, 10); err == nil {
+				t.Error("accepted invalid control reply")
+			}
+		})
 	}
 }

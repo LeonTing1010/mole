@@ -19,7 +19,7 @@ func TestBulkAcceptsCompleteSub100MillisecondSamples(t *testing.T) {
 	client := &http.Client{Transport: bulkSpeedTransport(func(r *http.Request) (*http.Response, error) {
 		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(strings.Repeat("x", size)))}, nil
 	})}
-	rate, err := bulkConcurrentWithClient(client, "http://sample.invalid", 8, size)
+	rate, err := bulkConcurrent(context.Background(), client, "http://sample.invalid", 8, size)
 	if err != nil || rate <= 0 {
 		t.Fatalf("complete fast download discarded: rate=%v err=%v", rate, err)
 	}
@@ -54,7 +54,7 @@ func TestFastBulkStillRejectsFailedOrIncompletePayloads(t *testing.T) {
 				}
 				return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(reader)}, nil
 			})}
-			if rate, err := bulkConcurrentWithClient(client, "http://sample.invalid", 8, size); err == nil || rate != 0 {
+			if rate, err := bulkConcurrent(context.Background(), client, "http://sample.invalid", 8, size); err == nil || rate != 0 {
 				t.Fatalf("%s qualified: rate=%v err=%v", mode, rate, err)
 			}
 		})
@@ -113,7 +113,7 @@ func TestBulkDoesNotFollowRedirect(t *testing.T) {
 		http.Redirect(w, r, target.URL, http.StatusFound)
 	}))
 	defer source.Close()
-	rate, err := bulkConcurrentWithClient(source.Client(), source.URL, 1, 1024)
+	rate, err := bulkConcurrent(context.Background(), source.Client(), source.URL, 1, 1024)
 	if err == nil || rate != 0 || redirected.Load() != 0 {
 		t.Fatalf("redirect accepted: rate=%v err=%v redirected=%d", rate, err, redirected.Load())
 	}

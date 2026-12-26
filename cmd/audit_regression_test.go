@@ -74,7 +74,8 @@ func TestGainScanRejectsUnappliedGain(t *testing.T) {
 		w.WriteHeader(500)
 	}))
 	defer s.Close()
-	_, _, _, _, err := scanAndPickGain(s.URL)
+	t.Setenv("HOME", t.TempDir())
+	_, err := tuneGain(t.Context(), s.URL, &Server{}, false)
 	if err == nil || bulk != 0 {
 		t.Fatalf("unapplied gains measured: bulk=%d err=%v", bulk, err)
 	}

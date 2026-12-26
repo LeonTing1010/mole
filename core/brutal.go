@@ -1,7 +1,7 @@
 package core
 
 import (
-	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -92,6 +92,7 @@ func LegProbe(port, timeoutMs int) (time.Duration, error) {
 type BrutalResult struct {
 	Reachable bool
 	Rate      int
+	Gain      int
 	Applied   int
 	Peers     int
 	Detail    string
@@ -120,7 +121,26 @@ func brutalRateURLAt(port, mbps, gain int) string {
 	return fmt.Sprintf("http://127.0.0.1:%d/rate?mbps=%d", port, mbps)
 }
 
+// KeeperGain reads the current gain when gain is zero. A write must be
+// acknowledged at the requested gain before it can qualify a sample.
+func KeeperGain(ctx context.Context, base string, gain int) (BrutalResult, error) {
+	url := base + "/gain"
+	if gain != 0 {
+		url += "?g=" + strconv.Itoa(gain)
+	}
+	res, err := keeperGET(ctx, url, 5000)
+	if err == nil && (res.Applied == 0 || res.Rate < 1 || res.Rate > 10000 ||
+		res.Gain < 5 || res.Gain > 80 || gain != 0 && res.Gain != gain) {
+		err = fmt.Errorf("keeper did not confirm pacing (rate=%d, gain=%d, applied=%d)", res.Rate, res.Gain, res.Applied)
+	}
+	return res, err
+}
+
 func brutalGET(url string, timeoutMs int) (BrutalResult, error) {
+	return keeperGET(context.Background(), url, timeoutMs)
+}
+
+func keeperGET(ctx context.Context, url string, timeoutMs int) (BrutalResult, error) {
 	var res BrutalResult
 	client := &http.Client{
 		Timeout: time.Duration(timeoutMs) * time.Millisecond,
@@ -129,7 +149,11 @@ func brutalGET(url string, timeoutMs int) (BrutalResult, error) {
 		// socket held open across pushes would report a stale success.
 		Transport: &http.Transport{DisableKeepAlives: true},
 	}
-	resp, err := client.Get(url)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return res, err
+	}
+	resp, err := fixedMeasurementClient(client).Do(req)
 	if err != nil {
 		return res, err
 	}
@@ -141,31 +165,14 @@ func brutalGET(url string, timeoutMs int) (BrutalResult, error) {
 	if len(body) > 8<<10 {
 		return res, fmt.Errorf("keeper body exceeds 8 KiB")
 	}
-	res = parseBrutalReply(string(body))
-	if resp.StatusCode >= 300 {
+	res, err = parseBrutalReply(string(body))
+	if resp.StatusCode != http.StatusOK {
 		if res.Detail == "" {
 			res.Detail = strings.TrimSpace(string(body))
 		}
 		return res, &keeperHTTPError{Status: resp.StatusCode, Detail: res.Detail}
 	}
-	// All three fields belong to the keeper contract, including valid zeroes.
-	// HTML, an empty body, or malformed numbers must not qualify a transport.
-	fields := map[string]bool{}
-	for _, line := range strings.Split(string(body), "\n") {
-		key, value, ok := strings.Cut(strings.TrimSpace(line), "=")
-		if !ok || (key != "rate" && key != "applied" && key != "peers") {
-			continue
-		}
-		n, err := strconv.Atoi(value)
-		if err != nil || n < 0 {
-			return res, fmt.Errorf("keeper invalid %s", key)
-		}
-		fields[key] = true
-	}
-	if !fields["rate"] || !fields["applied"] || !fields["peers"] {
-		return res, fmt.Errorf("keeper reply missing rate/applied/peers")
-	}
-	return res, nil
+	return res, err
 }
 
 type keeperHTTPError struct {
@@ -179,28 +186,38 @@ func (e *keeperHTTPError) Error() string {
 
 // parseBrutalReply reads the keeper's key=value lines. Unknown keys are
 // ignored so the node can grow a field without this end needing to agree.
-func parseBrutalReply(body string) BrutalResult {
+func parseBrutalReply(body string) (BrutalResult, error) {
 	var res BrutalResult
-	sc := bufio.NewScanner(strings.NewReader(body))
-	for sc.Scan() {
-		k, v, ok := strings.Cut(strings.TrimSpace(sc.Text()), "=")
+	// All three counters are required, including valid zeroes. Older
+	// keepers and reachability probes omit gain.
+	fields := map[string]*int{"rate": &res.Rate, "peers": &res.Peers, "applied": &res.Applied, "gain": &res.Gain}
+	for line := range strings.SplitSeq(body, "\n") {
+		k, v, ok := strings.Cut(strings.TrimSpace(line), "=")
 		if !ok {
 			continue
 		}
 		switch k {
 		case "reachable":
 			res.Reachable = v == "1"
-		case "rate":
-			res.Rate, _ = strconv.Atoi(v)
-		case "applied":
-			res.Applied, _ = strconv.Atoi(v)
-		case "peers":
-			res.Peers, _ = strconv.Atoi(v)
 		case "detail":
 			res.Detail = v
+		default:
+			dest, known := fields[k]
+			if !known {
+				continue
+			}
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 0 || dest == nil {
+				return res, fmt.Errorf("keeper invalid or repeated %s", k)
+			}
+			*dest = n
+			fields[k] = nil
 		}
 	}
-	return res
+	if fields["rate"] != nil || fields["peers"] != nil || fields["applied"] != nil {
+		return res, fmt.Errorf("keeper reply missing rate/applied/peers")
+	}
+	return res, nil
 }
 
 // legGateOpen says whether the fresh-dial verdict should be taken to the
