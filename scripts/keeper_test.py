@@ -24,7 +24,7 @@ class KeeperContract(unittest.TestCase):
                 super().close()
 
         self.ns.update(open=lambda *args: Rule(), read_rate=lambda: self.rate,
-                       read_gain=lambda: 20, write_rate=lambda rate: setattr(self, 'rate', rate),
+                       read_gain=lambda: 20, write_setting=lambda path, rate: setattr(self, 'rate', rate),
                        peers=lambda: {'192.0.2.4'}, module_ok=lambda: (True, ''),
                        subprocess=SimpleNamespace(run=self.run_command))
 
@@ -88,3 +88,30 @@ class KeeperContract(unittest.TestCase):
         writer.join(2)
         self.assertEqual(reply[0][0], 200)
         self.assertIn('rate=15625000', self.last_rule)
+
+
+class KeeperBurst(unittest.TestCase):
+    def test_eight_streams_and_latency_probe_can_queue_together(self):
+        # Mimic simultaneous arrivals before the accept loop gets its next turn.
+        import contextlib
+        import http.client
+        import socket
+        module = runpy.run_path(str(pathlib.Path(__file__).resolve().parents[1] / 'deploy/brutal-keeper.py'))
+        with module['Server'](('127.0.0.1', 0), module['H']) as server, contextlib.ExitStack() as stack:
+            lengths = [8192] * 8 + [1]
+            clients = []
+            for n in lengths:
+                sock = stack.enter_context(socket.create_connection(server.server_address, timeout=2))
+                sock.sendall(f'GET /bulk?bytes={n} HTTP/1.0\r\n\r\n'.encode())
+                clients.append(sock)
+            worker = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.02})
+            worker.start()
+            try:
+                for client, n in zip(clients, lengths):
+                    with http.client.HTTPResponse(client) as response:
+                        response.begin()
+                        self.assertEqual(response.status, 200)
+                        self.assertEqual(response.read(), module['BLOCK'][:n])
+            finally:
+                server.shutdown()
+                worker.join()

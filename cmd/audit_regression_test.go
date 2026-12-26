@@ -27,11 +27,13 @@ func TestKeeperRateWithoutGainPreservesGain(t *testing.T) {
 m=runpy.run_path(sys.argv[1]);g=m['H'].do_GET.__globals__
 assert g['read_rate']()==77, g['read_rate']()
 assert g['read_gain']()==15, g['read_gain']()
-g['write_rate']=lambda n:None
-g['write_gain'](20)
 g['apply']=lambda *a:(1,1,'')
-h=object.__new__(m['H']);h.path='/rate?mbps=100';h.reply=lambda *a:None
+h=object.__new__(m['H']);h.reply=lambda *a:None
+h.path='/gain?g=20'
 h.do_GET()
+h.path='/rate?mbps=100'
+h.do_GET()
+assert g['read_rate']()==100, g['read_rate']()
 assert g['read_gain']()==20, g['read_gain']()
 `
 	p := exec.Command("python3", "-c", script, path)

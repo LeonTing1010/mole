@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # mole-brutal-keeper: see cmd/brutal.go in mole. Loopback only.
-import http.server, ipaddress, os, socketserver, subprocess, threading, time, urllib.parse
+import http.server, ipaddress, os, subprocess, threading, time, urllib.parse
 
 # The two env overrides exist so the keeper can be run and tested off the node.
 # Unset — which is how systemd starts it — they are exactly the old constants.
@@ -18,32 +18,28 @@ DEFAULT_GAIN = max(5, min(80, int(os.environ.get("MOLE_DEFAULT_GAIN", "20"))))  
                     # gain=15 may still be optimal on lossy IPs where too many in-flight packets
                     # cause loss/retransmit collapse.
 
-def read_rate():
+def read_setting(path, default):
     try:
-        return max(1, int(open(RATE_FILE).read().strip()))
-    except Exception:
-        return DEFAULT_MBPS
+        with open(path) as stream:
+            return int(stream.read())
+    except (OSError, ValueError):
+        return default
 
-def write_rate(n):
-    tmp = RATE_FILE + ".tmp"
+
+def write_setting(path, n):
+    tmp = path + ".tmp"
     with open(tmp, "w") as f:
         f.write("%d\n" % n)
-    os.replace(tmp, RATE_FILE)
+    os.replace(tmp, path)
+
+
+def read_rate():
+    return max(1, read_setting(RATE_FILE, DEFAULT_MBPS))
+
 
 def read_gain():
-    try:
-        g = int(open(GAIN_FILE).read().strip())
-        return max(5, min(80, g))  # Brutal kernel bounds
-    except Exception:
-        return DEFAULT_GAIN
+    return max(5, min(80, read_setting(GAIN_FILE, DEFAULT_GAIN)))
 
-def write_gain(n):
-    g = max(5, min(80, int(n)))
-    tmp = GAIN_FILE + ".tmp"
-    with open(tmp, "w") as f:
-        f.write("%d\n" % g)
-    os.replace(tmp, GAIN_FILE)
-    return g
 
 def peers():
     """Addresses currently established on the leg port, as the node sees them.
@@ -55,7 +51,7 @@ def peers():
     """
     try:
         out = subprocess.run(["ss", "-Htn", "state", "established", "( sport = :%d )" % LEG_PORT],
-                             capture_output=True, text=True).stdout
+                             capture_output=True, text=True, check=True, timeout=2).stdout
     except Exception:
         return set()
     ips = set()
@@ -76,7 +72,7 @@ def peers():
             continue
     return ips
 
-applied = {}  # ip -> rate last applied
+applied = set()  # peers confirmed by the last sweep
 lock = threading.RLock()
 
 def module_ok():
@@ -104,7 +100,7 @@ def apply():
             try:
                 with open(PROC_RULES, "w") as f:
                     f.write("add %s rate=%d gain=%d\n" % (prefix, rate * 125000, gain))
-                applied[ip] = rate
+                applied.add(ip)
             except OSError as e:
                 detail = "/proc write failed: %s" % str(e)[:200]
         if ips - routes and not detail:
@@ -125,7 +121,7 @@ def ensure_routes(ips):
         ip_cmd = ["ip"] if version == 4 else ["ip", "-6"]
         try:
             existing = subprocess.run(ip_cmd + ["route", "show", "proto", "233"],
-                                      capture_output=True, text=True, check=True)
+                                      capture_output=True, text=True, check=True, timeout=2)
             for line in existing.stdout.splitlines():
                 cols = line.split()
                 if not cols:
@@ -137,7 +133,7 @@ def ensure_routes(ips):
             if not missing:
                 continue
             default = subprocess.run(ip_cmd + ["route", "show", "default"],
-                                     capture_output=True, text=True, check=True).stdout.splitlines()
+                                     capture_output=True, text=True, check=True, timeout=2).stdout.splitlines()
             cols = default[0].split()
             dev = cols[cols.index("dev") + 1]
             via = cols[cols.index("via") + 1] if "via" in cols else None
@@ -145,7 +141,7 @@ def ensure_routes(ips):
                 hop = ["via", via] if via else []
                 result = subprocess.run(ip_cmd + ["route", "replace", prefix] + hop +
                                         ["dev", dev, "congctl", "lock", "brutal", "proto", "233"],
-                                        capture_output=True)
+                                        capture_output=True, timeout=2)
                 if result.returncode == 0:
                     confirmed.add(ip)
         except (OSError, subprocess.SubprocessError, ValueError, IndexError):
@@ -164,6 +160,8 @@ def loop():
 
 
 class H(http.server.BaseHTTPRequestHandler):
+    timeout = 30  # idle socket, not total time to deliver a slow download
+
     def log_message(self, *a):
         pass
     def do_GET(self):
@@ -180,14 +178,14 @@ class H(http.server.BaseHTTPRequestHandler):
                     self.reply("invalid rate or gain\n", 400)
                     return
                 if rate is not None:
-                    write_rate(rate)
+                    write_setting(RATE_FILE, rate)
                 if gain is not None:
-                    write_gain(gain)
+                    write_setting(GAIN_FILE, gain)
                 if rate is not None or gain is not None:
                     got, npeers, detail = apply()
                 else:
                     ips = peers()
-                    got, npeers, detail = len(ips & applied.keys()), len(ips), ""
+                    got, npeers, detail = len(ips & applied), len(ips), ""
                 body = "rate=%d\ngain=%d\napplied=%d\npeers=%d\n" % (read_rate(), read_gain(), got, npeers)
                 if detail:
                     body += "detail=%s\n" % detail
@@ -201,11 +199,11 @@ class H(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Type", "application/octet-stream")
             self.send_header("Content-Length", str(n))
             self.end_headers()
-            left = n
-            while left > 0:
-                chunk = BLOCK if left >= len(BLOCK) else BLOCK[:left]
+            block = memoryview(BLOCK)
+            while n:
+                chunk = block[:n]
                 self.wfile.write(chunk)
-                left -= len(chunk)
+                n -= len(chunk)
         elif u.path == "/reachable":
             # This request arrived through an authenticated tunnel. It proves
             # transport delivery, independently of the optional kernel module.
@@ -224,11 +222,11 @@ class H(http.server.BaseHTTPRequestHandler):
             ips = peers()
             rules = ""
             try:
-                rules = subprocess.run(["brutalctl", "list"], capture_output=True, text=True).stdout
-            except FileNotFoundError:
-                detail = detail or "brutalctl is not installed"
+                rules = subprocess.run(["brutalctl", "list"], capture_output=True, text=True, check=True, timeout=2).stdout
+            except (OSError, subprocess.SubprocessError):
+                detail = detail or "brutalctl list unavailable"
             with lock:
-                body = "rate=%d\napplied=%d\npeers=%d\n" % (read_rate(), len(ips & applied.keys()), len(ips))
+                body = "rate=%d\napplied=%d\npeers=%d\n" % (read_rate(), len(ips & applied), len(ips))
             if detail:
                 body += "detail=%s\n" % detail
             self.reply(body + rules, 200 if ok else 503)
@@ -242,9 +240,10 @@ class H(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b)
 
-class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
-    daemon_threads = True
-    allow_reuse_address = True
+class Server(http.server.ThreadingHTTPServer):
+    # One gain sweep can open eight connections in a single burst, alongside
+    # latency probes and control requests. TCPServer defaults to only five.
+    request_queue_size = 32
 
 if __name__ == "__main__":
     threading.Thread(target=loop, daemon=True).start()
