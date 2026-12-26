@@ -93,3 +93,29 @@ func TestReadLegToleratesHumanEditing(t *testing.T) {
 		}
 	}
 }
+
+func TestAdaptivePreservesRunningLegacyPinAndAllowsFailover(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	for _, prev := range []string{LegAuto, LegHy2, LegReality} {
+		if prev != "" {
+			if err := WriteLeg(prev); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := WriteLeg(LegAdaptive); err != nil {
+			t.Fatal(err)
+		}
+		if InitialLeg() != prev || ReadLegMode() != LegAdaptive || ReadLeg() != LegAuto {
+			t.Fatalf("adaptive masked failover or changed live pin %q", prev)
+		}
+		if err := WriteLeg(LegHy2); err != nil || ReadLegMode() != LegHy2 {
+			t.Fatal("manual pin lost")
+		}
+		if err := WriteLeg(LegAdaptive); err != nil {
+			t.Fatal(err)
+		}
+		if err := ClearLeg(); err != nil || ReadLegMode() != LegAuto {
+			t.Fatal("auto did not clear adaptive")
+		}
+	}
+}

@@ -169,6 +169,8 @@ func printSupervisorState() {
 		// fault that will not clear.
 		case onStandby && utils.ReadLeg() == utils.LegReality:
 			fmt.Printf("   Profile: 📌 leg pinned — VLESS+REALITY over TCP/443, %s (fallback to hy2 disarmed; \"mole leg auto\" to release)\n", tcpProfile)
+		case onStandby && st.AdaptiveLeg:
+			fmt.Printf("   Profile: adaptive, VLESS+REALITY over TCP/443, %s\n", tcpProfile)
 		case onStandby:
 			fmt.Printf("   Profile: VLESS+REALITY over TCP/443, %s (primary; hy2 ladder ↓%d Mbps on standby)\n", tcpProfile, st.BandwidthDownMbps)
 		case strings.HasPrefix(st.BandwidthProfile, "fallback-hy2/") && st.RealityServerDown != "":
@@ -383,6 +385,10 @@ func routeLine(st *utils.State) string {
 	switch {
 	case onStandby && utils.ReadLeg() == utils.LegReality:
 		return fmt.Sprintf("REALITY (TCP/443), pinned · %s", realityPacingStatus(st))
+	case st.AdaptiveLeg && onStandby:
+		return fmt.Sprintf("REALITY (TCP/443), adaptive · %s", realityPacingStatus(st))
+	case st.AdaptiveLeg && strings.HasPrefix(st.BandwidthProfile, "adaptive-hy2/"):
+		return fmt.Sprintf("hy2 (UDP/443), adaptive · Brutal %d Mbps", st.BandwidthDownMbps)
 	case onStandby:
 		return fmt.Sprintf("REALITY (TCP/443), primary · %s", realityPacingStatus(st))
 	case utils.ReadLeg() == utils.LegHy2:

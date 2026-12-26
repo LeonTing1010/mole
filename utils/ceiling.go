@@ -54,16 +54,16 @@ func WriteCeilingSetting(setting CeilingSetting) error {
 		return fmt.Errorf("ceiling must be positive, got %d", setting.Down)
 	}
 	if !setting.Tune {
-		if err := removeCeilingFile(ceilingTunePath()); err != nil {
+		if err := removePreferenceFile(ceilingTunePath()); err != nil {
 			return err
 		}
 	}
 	data := []byte(strconv.Itoa(setting.Down) + "\n")
-	if err := writeCeilingFile(CeilingPath(), data); err != nil {
+	if err := writePreferenceFile(CeilingPath(), data); err != nil {
 		return err
 	}
 	if setting.Tune {
-		return writeCeilingFile(ceilingTunePath(), data)
+		return writePreferenceFile(ceilingTunePath(), data)
 	}
 	return nil
 }
@@ -90,7 +90,7 @@ func WriteTunedCeiling(server string, seed, down int) error {
 	if err != nil {
 		return err
 	}
-	return writeCeilingFile(filepath.Join(MoleDir(), "tuned-ceiling.json"), data)
+	return writePreferenceFile(filepath.Join(MoleDir(), "tuned-ceiling.json"), data)
 }
 
 type tunedRealityRate struct {
@@ -145,10 +145,10 @@ func SaveRealityRate(node, network string, seed, down, phy int, needsCheck bool)
 	if err != nil {
 		return err
 	}
-	return writeCeilingFile(filepath.Join(MoleDir(), "tuned-reality-rate.json"), data)
+	return writePreferenceFile(filepath.Join(MoleDir(), "tuned-reality-rate.json"), data)
 }
 
-func writeCeilingFile(path string, data []byte) error {
+func writePreferenceFile(path string, data []byte) error {
 	file, err := os.CreateTemp(MoleDir(), ".ceiling-*")
 	if err != nil {
 		return err
@@ -168,13 +168,13 @@ func writeCeilingFile(path string, data []byte) error {
 // ClearCeiling removes the pin, returning the scheduler to clock control.
 // A missing file is success — clearing an unpinned ceiling is a no-op.
 func ClearCeiling() error {
-	if err := removeCeilingFile(ceilingTunePath()); err != nil {
+	if err := removePreferenceFile(ceilingTunePath()); err != nil {
 		return err
 	}
-	return removeCeilingFile(CeilingPath())
+	return removePreferenceFile(CeilingPath())
 }
 
-func removeCeilingFile(path string) error {
+func removePreferenceFile(path string) error {
 	err := os.Remove(path)
 	if os.IsNotExist(err) {
 		return nil

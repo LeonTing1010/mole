@@ -72,8 +72,9 @@ const (
 // failing. The clock arrives as a parameter rather than being read here, which
 // is what makes a ten-minute dwell testable in microseconds.
 type fallbackState struct {
-	on    bool
-	since time.Time
+	elected bool // selected for throughput while both paths were healthy
+	on      bool
+	since   time.Time
 	// lastBack is when traffic was last handed back to the primary, used to
 	// tell a return that held from one that did not.
 	lastBack time.Time
@@ -101,7 +102,7 @@ func (b *fallbackState) enter(now time.Time) bool {
 	if next < fallbackMinDwell {
 		next = fallbackMinDwell
 	}
-	b.on, b.since, b.dwell = true, now, next
+	b.on, b.since, b.dwell, b.elected = true, now, next, false
 	return true
 }
 
@@ -118,7 +119,7 @@ func (b *fallbackState) leave(now time.Time) bool {
 	if !b.on {
 		return false
 	}
-	b.on, b.lastBack = false, now
+	b.on, b.lastBack, b.elected = false, now, false
 	return true
 }
 

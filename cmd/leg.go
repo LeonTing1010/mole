@@ -11,12 +11,14 @@ import (
 )
 
 var legCmd = &cobra.Command{
-	Use:   "leg [hy2|reality|auto]",
+	Use:   "leg [hy2|reality|auto|adaptive]",
 	Short: "Choose automatic failover or pin one transport",
 	Long: `Choose how new connections use the two protocols on the same node.
 
   reality   Hold VLESS+REALITY over TCP/443.
   hy2       Hold the hysteria2 bandwidth ladder over UDP/443.
+  adaptive  Compare downloads on both healthy legs and keep automatic failover.
+            Up to 8 MiB per comparison, hourly and on link or rung changes.
   auto      Use REALITY as primary with measured fallback and recovery.
 
 Existing connections keep their original transport when the mode changes.
@@ -46,6 +48,11 @@ func runLeg(_ *cobra.Command, args []string) error {
 	switch arg {
 	case "both":
 		return fmt.Errorf("mixed routing has been removed; use \"mole leg auto\", \"mole leg reality\" or \"mole leg hy2\"")
+	case "adaptive":
+		if srv.StandbyURI() == "" || len(srv.Schedule().Rungs()) < 2 {
+			return fmt.Errorf("adaptive mode requires REALITY and a Hysteria2 bandwidth ladder")
+		}
+		want = utils.LegAdaptive
 	case "auto":
 		want = utils.LegAuto
 	case "reality", "tcp":
@@ -57,7 +64,7 @@ func runLeg(_ *cobra.Command, args []string) error {
 		want = utils.LegHy2
 		target = core.BandwidthRungTag(currentRung(srv))
 	default:
-		return fmt.Errorf("expected \"hy2\", \"reality\" or \"auto\", got %q", args[0])
+		return fmt.Errorf("expected \"hy2\", \"reality\", \"adaptive\" or \"auto\", got %q", args[0])
 	}
 	pid, perr := utils.ReadPID()
 	running := perr == nil && utils.IsRunning(pid)
@@ -74,6 +81,10 @@ func runLeg(_ *cobra.Command, args []string) error {
 		return fmt.Errorf("write leg pin: %w", err)
 	}
 
+	if want == utils.LegAdaptive {
+		fmt.Println("Adaptive selection enabled. A compatible supervisor compares both paths on its next healthy tick. Older daemons keep their current policy until the next mole up.")
+		return nil
+	}
 	if !running {
 		if want == utils.LegAuto {
 			fmt.Println("Leg → auto — mole will choose when it starts.")
@@ -125,8 +136,13 @@ func currentRung(srv *Server) int {
 }
 
 func printLeg(srv *Server) {
-	pin := utils.ReadLeg()
+	pin := utils.ReadLegMode()
 	switch pin {
+	case utils.LegAdaptive:
+		fmt.Println("Leg:     adaptive — compare downloads with automatic failover")
+		if st, err := utils.ReadState(); err != nil || !st.AdaptiveLeg {
+			fmt.Println("         Waiting for a compatible dual-transport supervisor to apply the mode.")
+		}
 	case utils.LegReality:
 		fmt.Println("Leg:     reality (pinned) — VLESS+REALITY over TCP/443; fallback to hy2 disarmed")
 	case utils.LegHy2:
@@ -160,5 +176,6 @@ func printLeg(srv *Server) {
 	}
 	fmt.Println("         mole leg reality   hold TCP (the primary; disarms the fallback)")
 	fmt.Println("         mole leg hy2       hold UDP (Brutal ladder; bypasses the primary)")
+	fmt.Println("         mole leg adaptive  compare both transports with automatic failover")
 	fmt.Println("         mole leg auto      back to automatic")
 }

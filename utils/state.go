@@ -44,6 +44,7 @@ const (
 // State is the supervisor's live view of the connection, persisted so that
 // `mole status` can read it without IPC.
 type State struct {
+	AdaptiveLeg      bool         `json:"adaptive_leg,omitempty"`
 	Mode             Mode         `json:"mode"`
 	PID              int          `json:"pid"`
 	SingboxPID       int          `json:"singbox_pid,omitempty"`

@@ -1341,7 +1341,7 @@ func (s *Supervisor) enterFallback(generation uint64, cause string) {
 		return
 	}
 	// Do not announce a fallback before the local selector acknowledges it.
-	dwell, err := s.commitLegDecision(generation, false, target)
+	dwell, err := s.commitLegDecision(generation, false, target, "")
 	if err != nil {
 		log.Printf("fallback: select %s failed: %v — retaining prior decision", target, err)
 		return
@@ -1414,7 +1414,7 @@ func (s *Supervisor) handoffToPrimary(generation uint64, reason string) {
 	if !s.legDecisionCurrent(generation, true) {
 		return
 	}
-	if _, err := s.commitLegDecision(generation, true, RealityLegTag); err != nil {
+	if _, err := s.commitLegDecision(generation, true, RealityLegTag, ""); err != nil {
 		log.Printf("fallback: primary selection failed (%v); retaining fallback", err)
 		return
 	}
@@ -1561,10 +1561,19 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 		}
 		gov = NewRateGovernor(start, 3, s.schedule.RealityRateCeiling(seed))
 	}
+	adaptiveStarted := false
 	apply := func(generation uint64) {
 		if generation != s.probeGeneration.Load() {
 			return
 		}
+		enabled := s.adaptiveEnabled()
+		if enabled && !adaptiveStarted && backoff == 0 && s.seedAdaptive(ctx, generation) {
+			generation++ // resetKeepaliveCountLocked retires exactly one generation
+		}
+		if generation != s.probeGeneration.Load() {
+			return
+		}
+		adaptiveStarted = enabled
 		pacingChanged := false
 		now := time.Now()
 		member := s.schedule.Member(now)
@@ -1696,8 +1705,10 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 		// status` reads. Guarded on the recorded values so a steady tunnel still
 		// costs no writes unless pacing capability was refreshed.
 		s.stateMu.Lock()
-		stale := s.state.BandwidthProfile != name || s.state.BandwidthDownMbps != down
+		adaptive := s.adaptiveEnabled()
+		stale := s.state.BandwidthProfile != name || s.state.BandwidthDownMbps != down || s.state.AdaptiveLeg != adaptive
 		if stale {
+			s.state.AdaptiveLeg = adaptive
 			s.state.BandwidthProfile = name
 			s.state.BandwidthDownMbps = down
 		}
@@ -1752,6 +1763,7 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 	// Poll for a radio change only in opt-in mode. Stable links do not
 	// generate background bulk traffic.
 	var trigger realityTuneTrigger
+	var comparison adaptiveClock
 	var lastPoll time.Time
 	var polledLink uint64
 	for {
@@ -1796,10 +1808,16 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 			if healLinkGeneration != s.linkGeneration.Load() {
 				heal = previousHeal
 			}
+			if backoff == 0 && s.compareTransports(ctx, &comparison, applied, sampleTransport) {
+				apply(s.probeGeneration.Load())
+				continue
+			}
 			if gov == nil {
 				continue
 			}
-			if applied != RealityLegTag || !s.healthUsable() {
+			// Recheck TCP capacity even while a faster, healthy UDP leg carries traffic.
+			elected := s.electedHy2() && s.adaptiveEnabled()
+			if (applied != RealityLegTag && !elected) || !s.healthUsable() {
 				trigger.ready = false
 				continue
 			}
@@ -1827,7 +1845,8 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 			client := &http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
 			pathStable := func() bool {
 				return ctx.Err() == nil && generation == s.probeGeneration.Load() &&
-					utils.ReadLeg() != utils.LegHy2 && !s.onFallback() && s.healthUsable()
+					utils.ReadLeg() != utils.LegHy2 && s.onFallback() == elected && s.healthUsable() &&
+					(!elected || s.electedHy2() && s.adaptiveEnabled())
 			}
 			measure := func() (governorSample, error) {
 				if !pathStable() {
@@ -1970,6 +1989,9 @@ func (s *Supervisor) schedulerPickLeg(member, name string) (string, string) {
 		name = "leg-hy2/" + name
 	default:
 		if s.hasReality {
+			if s.electedHy2() && s.adaptiveEnabled() {
+				return member, "adaptive-hy2/" + name
+			}
 			s.tryReturnToPrimary()
 			if s.onFallback() {
 				name = "fallback-hy2/" + name

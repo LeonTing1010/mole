@@ -12,12 +12,13 @@ var errObsoleteLegDecision = errors.New("leg decision belongs to an obsolete pat
 
 // The caller serializes selector writes with legDecisionMu. Link retirement
 // and monitoring may proceed while the control request is in flight.
-func (s *Supervisor) commitLegDecision(generation uint64, onFallback bool, target string) (time.Duration, error) {
+func (s *Supervisor) commitLegDecision(generation uint64, onFallback bool, target, adaptiveRung string) (time.Duration, error) {
 	if err := s.clash.confirmAutomaticProxy(context.Background(), target); err != nil {
 		return 0, err
 	}
 	s.stateMu.Lock()
-	if !s.legDecisionCurrentLocked(generation, onFallback) || !onFallback && target != s.ladderTarget() {
+	if !s.legDecisionCurrentLocked(generation, onFallback) || !onFallback && target != s.ladderTarget() ||
+		adaptiveRung != "" && (!s.adaptiveEnabled() || adaptiveRung != s.ladderTarget() || !adaptiveHealthy(s.state)) {
 		s.stateMu.Unlock()
 		s.reconcileLegSelector(context.Background(), target)
 		return 0, errObsoleteLegDecision
@@ -27,6 +28,7 @@ func (s *Supervisor) commitLegDecision(generation uint64, onFallback bool, targe
 		s.fallback.leave(time.Now())
 	} else {
 		s.fallback.enter(time.Now())
+		s.fallback.elected = adaptiveRung != ""
 	}
 	dwell := s.fallback.dwell
 	s.fallbackMu.Unlock()

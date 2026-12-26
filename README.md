@@ -131,9 +131,30 @@ as IPv4 succeeds. Direct routes for node addresses cover individual hosts
 
 ```bash
 mole leg auto        # REALITY primary, hy2 fallback (default)
+mole leg adaptive    # opt in to matched download comparisons and failover
 mole leg reality     # pin to REALITY only
 mole leg hy2         # pin to hy2 only
 ```
+
+Adaptive mode requires both transports and a Hysteria2 bandwidth ladder.
+When enabled from a pinned UDP leg, Mole verifies its keeper and Internet
+egress before retaining it as the starting path. On the next healthy
+scheduler tick, Mole compares REALITY with the selected
+HY2 rung on isolated keeper routes. It keeps failure recovery enabled.
+Healthy links are rechecked hourly. A physical link or rung change can
+trigger an earlier comparison after eight minutes. The first pair uses
+4 MiB of payload. Only a qualifying challenger earns a second pair in reverse
+order, for 8 MiB total. These downloads count toward your data allowance.
+
+Each pair needs over 20% higher throughput, a shorter sum of download time
+and one loaded request, and a loaded request within one second. The candidate
+must also pass a fresh Internet egress check. Missing observations, a local
+link problem or a change in the current route invalidate the comparison.
+A speed-selected HY2 leg stays eligible for immediate failure recovery.
+Normal health failover retains its own recovery checks. The optional TCP rate
+governor can still remeasure capacity on a healthy speed-selected HY2 path.
+Use `mole leg auto` to stop comparisons. A manual pin also cancels adaptive
+mode. Older running daemons keep their existing pin until the next `mole up`.
 
 For download-priority Hysteria2, run `mole ceiling tune` once. On a
 dual-transport node, tuning runs when `mole leg hy2` is selected. At each
@@ -155,7 +176,7 @@ confirmed recovery. Manual protocol pins override automatic selection. Local
 link failures do not count as transport failures; existing ENOBUFS self-healing,
 scheduled ceilings and TCP pacing remain active.
 
-There are no periodic mixture downloads or automatic source-port allocations.
+A single application connection uses a single transport.
 The optional REALITY rate governor is independent and remains opt-in. The old
 `both` mode has been removed; a saved `both` pin is treated as `auto` when this
 version starts. Existing connections retain their transport when the selector
@@ -203,8 +224,7 @@ client-side governor instead:
 
 `reality_down_mbps` is the initial rate. Automatic mode can reuse the last
 confirmed tuning result for the same node, local network and initial setting,
-bounded by the configured peak. A stable connection sends only the normal
-health checks and periodic rule refreshes.
+bounded by the configured peak. On stable links the rate governor itself generates no periodic bulk tests.
 
 On a matching network, a saved rate skips the startup download when the
 radio speed is comparable. A new network, a twofold change in Wi-Fi speed
@@ -212,10 +232,10 @@ or recovery after an outage can trigger a fresh comparison. Older Wi-Fi
 cache entries without a radio reading need one refresh.
 
 Each comparison uses one baseline and at most one higher-rate trial, each
-up to 16 MiB. A severe shortfall can lower the rate immediately. On Wi-Fi
-the trial is bounded by half the reported transmit speed, four times the
-current rate and the configured ceiling. Without a radio reading the trial
-uses a 35% step. The trial needs at least 10% more throughput and acceptable
+up to 16 MiB. A severe shortfall can lower the rate immediately. A healthy baseline
+permits a 35% step even on an asymmetric radio. A high transmit rate can
+justify a larger trial up to half that reading or four times the original
+rate, whichever is lower. All trials respect the configured ceiling. The trial needs at least 10% more throughput and acceptable
 loaded latency. Mole restores the baseline on rejection and limits an
 accepted rate to 125% of measured payload throughput. A severe reduction or
 incomplete comparison allows one retry after eight minutes with a fresh
