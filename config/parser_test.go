@@ -589,3 +589,26 @@ func TestParseHysteria2PortHopping(t *testing.T) {
 		})
 	}
 }
+
+func TestNodeDirectRoutesCoverOnlyConfiguredHosts(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	v6 := strings.Replace(testRealityURI, "198.51.100.10", "[2001:db8::2]", 1)
+	cfg, err := BuildWithStandby(testHy2URI, v6, "[2001:db8:0::2]", "2001:db8::3", "1.2.3.4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, rule := range cfg.Route.Rules {
+		if rule.Outbound == "direct" {
+			for _, prefix := range rule.IPCIDR {
+				if strings.HasPrefix(prefix, "2001:db8:") || strings.HasPrefix(prefix, "1.2.3.4/") {
+					got = append(got, prefix)
+				}
+			}
+		}
+	}
+	slices.Sort(got)
+	if !slices.Equal(got, []string{"1.2.3.4/32", "2001:db8::2/128", "2001:db8::3/128"}) {
+		t.Fatalf("unexpected node bypasses %v", got)
+	}
+}

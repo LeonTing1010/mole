@@ -338,3 +338,85 @@ exec /bin/sleep 10
 		t.Fatalf("attempts %q: %v", attempts, err)
 	}
 }
+
+func TestPreferredPathCancelsAndJoinsSlowerCandidate(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	started, finished := make(chan struct{}), make(chan struct{})
+	got, ok := firstReachable(ctx, []int{4, 6}, func(ctx context.Context, family int) bool {
+		if family == 4 {
+			<-started
+			return true
+		}
+		close(started)
+		<-ctx.Done()
+		close(finished)
+		return false
+	})
+	if !ok || got != 4 || ctx.Err() != nil {
+		t.Fatal("preferred success waited for the other family's deadline")
+	}
+	select {
+	case <-finished:
+	default:
+		t.Fatal("canceled probe survived selection")
+	}
+}
+
+func TestStartupProbesBothProtocolsTogether(t *testing.T) {
+	srv := testDualNode()
+	srv.IPv6 = ""
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	hy2, reality := make(chan struct{}), make(chan struct{})
+	_, err := selectStartupPaths(ctx, srv, func(ctx context.Context, leg, addr string, _ time.Duration) (time.Duration, utils.ProbeVerdict, error) {
+		ready, other := hy2, reality
+		if leg == "reality" {
+			ready, other = reality, hy2
+		}
+		select {
+		case <-ready:
+			t.Error("retried after cancellation")
+		default:
+			close(ready)
+		}
+		select {
+		case <-other:
+		case <-ctx.Done():
+		}
+		return time.Millisecond, utils.ProbeAlive, nil
+	})
+	if err != nil {
+		t.Fatalf("protocol probes did not overlap: %v", err)
+	}
+}
+
+func BenchmarkStartupPaths(b *testing.B) {
+	for _, silent := range []bool{false, true} {
+		name := "both-answer"
+		if silent {
+			name = "silent-secondary"
+		}
+		b.Run(name, func(b *testing.B) {
+			srv := testDualNode()
+			probe := func(ctx context.Context, leg, addr string, timeout time.Duration) (time.Duration, utils.ProbeVerdict, error) {
+				host, _, _ := net.SplitHostPort(addr)
+				if silent && host == srv.IPv6 {
+					select {
+					case <-ctx.Done():
+					case <-time.After(timeout):
+					}
+					return 0, utils.ProbeSilent, nil
+				}
+				time.Sleep(40 * time.Millisecond)
+				return 40 * time.Millisecond, utils.ProbeAlive, nil
+			}
+			for b.Loop() {
+				paths, err := selectStartupPaths(context.Background(), srv, probe)
+				if err != nil || paths.hy2.addr != "127.0.0.1:24443" || paths.reality.addr != "127.0.0.1:24444" {
+					b.Fatal("wrong path", err)
+				}
+			}
+		})
+	}
+}

@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -24,7 +26,7 @@ func ParseOutbound(uri string) (*OutboundConfig, error) { return parseServerURL(
 
 // Build assembles a sing-box config from a server URI (vless://, hy2://).
 // extraVPSIPs lists additional VPS IPs (other address family) that also need
-// a /32 direct bypass rule so SSH/scp to the VPS never travels through the tunnel.
+// a direct host route so SSH/scp to the VPS never travels through the tunnel.
 func Build(serverURI string, extraVPSIPs ...string) (*SingboxConfig, error) {
 	return BuildWithStandby(serverURI, "", extraVPSIPs...)
 }
@@ -42,7 +44,7 @@ func Build(serverURI string, extraVPSIPs ...string) (*SingboxConfig, error) {
 // rebuilds the TUN, which is a real outage, and it would land in the middle of
 // the exact episode the standby leg exists to survive.
 // extraVPSIPs lists additional VPS IPs (other address family) that also need
-// a /32 direct bypass rule so SSH/scp to the VPS never travels through the tunnel.
+// a direct host route so SSH/scp to the VPS never travels through the tunnel.
 func BuildWithStandby(serverURI, standbyURI string, extraVPSIPs ...string) (*SingboxConfig, error) {
 	outbound, err := parseServerURL(serverURI)
 	if err != nil {
@@ -54,24 +56,16 @@ func BuildWithStandby(serverURI, standbyURI string, extraVPSIPs ...string) (*Sin
 	bestDNS := utils.PreferredDirectDNS()
 
 	// Custom + builtin rules (combined for DNS suffix analysis).
-	customRules := loadCustomRules()
-	builtinRules := loadBuiltinRules()
-	directSources := append(append([]RouteRule{}, builtinRules...), customRules...)
-
+	domainRules := LoadRoutingRules()
 	dnsServers := buildDNSServers(bestDNS)
-	dnsRules, geositeCN := buildDNSRules(outbound, directSources)
+	dnsRules, geositeCN := buildDNSRules(outbound, domainRules)
 
 	proxyOutbounds, hy2GateTarget := buildProxyOutbounds(serverURI, standbyURI, outbound)
-	hasReality := hasRealityLeg(proxyOutbounds)
-
-	inbounds, proxyOutbounds, hasRateLeg := buildInbounds(hasReality, hy2GateTarget, standbyURI, proxyOutbounds)
-
-	baseRules := buildBaseRules(hasReality, hasRateLeg, hy2GateTarget)
-	systemRules := buildSystemRules(outbound, standbyURI, extraVPSIPs...)
+	inbounds, baseRules, proxyOutbounds := buildInboundRoutes(proxyOutbounds, hy2GateTarget)
+	systemRules := buildSystemRules(proxyOutbounds, extraVPSIPs...)
 
 	// Hot rule-set materialization — domain rules split into local rule-sets
 	// for live-reload; inline rules + hotRefs + systemRules form the route chain.
-	domainRules := append(append([]RouteRule{}, builtinRules...), customRules...)
 	hotByOutbound, hotOrder, inlineRules := SplitHotRules(domainRules)
 	if err := DetectHotRuleConflicts(hotByOutbound); err != nil {
 		return nil, err
@@ -81,12 +75,7 @@ func BuildWithStandby(serverURI, standbyURI string, extraVPSIPs ...string) (*Sin
 	}
 	hotDecls, hotRefs := HotRuleSetRefs(hotOrder)
 
-	routeRules := []RouteRule{}
-	routeRules = append(routeRules, baseRules...)
-	routeRules = append(routeRules, inlineRules...)
-	routeRules = append(routeRules, hotRefs...)
-	routeRules = append(routeRules, systemRules...)
-
+	routeRules := slices.Concat(baseRules, inlineRules, hotRefs, systemRules)
 	ruleSets := buildRuleSets(geositeCN, hotDecls)
 
 	return &SingboxConfig{
@@ -132,16 +121,6 @@ func (cfg *SingboxConfig) EnableStartupTune() {
 	cfg.Route.Rules = append([]RouteRule{
 		{Inbound: []string{core.StartupTuneInbound}, Outbound: core.StartupTuneSelector},
 	}, cfg.Route.Rules...)
-}
-
-// hasRealityLeg reports whether a proxy outbound list carries the REALITY leg.
-func hasRealityLeg(outbounds []OutboundConfig) bool {
-	for _, o := range outbounds {
-		if o.Tag == core.RealityLegTag {
-			return true
-		}
-	}
-	return false
 }
 
 // buildDNSServers returns the three base DNS servers (direct, remote, fake).
@@ -199,13 +178,9 @@ func buildDNSRules(outbound *OutboundConfig, directSources []RouteRule) ([]DNSRu
 	return rules, geositeCN
 }
 
-// buildInbounds constructs TUN + DNS inbound + Brutal keeper forwarders.
-// When a REALITY leg exists it appends the brutal keeper forwarder, and when
-// the standby is a usable vless:// it also appends a non-mux rate-push leg.
-// The rate leg is also appended to proxyOutbounds (returned).
-// Returns the inbounds slice, the possibly-extended proxyOutbounds, and
-// whether the rate leg materialized.
-func buildInbounds(hasReality bool, hy2GateTarget, standbyURI string, proxyOutbounds []OutboundConfig) ([]InboundConfig, []OutboundConfig, bool) {
+// Build each loopback listener and its pinned route together. The rate
+// channel copies the exact selected REALITY endpoint without entering its pool.
+func buildInboundRoutes(outbounds []OutboundConfig, hy2GateTarget string) ([]InboundConfig, []RouteRule, []OutboundConfig) {
 	inbounds := []InboundConfig{
 		{
 			Type:        "tun",
@@ -223,127 +198,66 @@ func buildInbounds(hasReality bool, hy2GateTarget, standbyURI string, proxyOutbo
 			ListenPort: 53,
 		},
 	}
-	if !hasReality {
-		return inbounds, proxyOutbounds, false
-	}
-	// Multiplexed brutal keeper forwarder onto node loopback.
-	inbounds = append(inbounds, InboundConfig{
-		Type:            "direct",
-		Tag:             core.BrutalInboundTag,
-		Listen:          "127.0.0.1",
-		ListenPort:      core.BrutalKeeperPort,
-		OverrideAddress: "127.0.0.1",
-		OverridePort:    core.BrutalKeeperPort,
-	})
-	hasRateLeg := false
-	if rateLeg, err := parseServerURL(standbyURI); err == nil && rateLeg.Type == "vless" {
-		rateLeg.Tag = core.RealityRateLegTag
-		rateLeg.Multiplex = nil
-		proxyOutbounds = append(proxyOutbounds, *rateLeg)
-		hasRateLeg = true
-		inbounds = append(inbounds, InboundConfig{
-			Type:            "direct",
-			Tag:             core.BrutalRateInboundTag,
-			Listen:          "127.0.0.1",
-			ListenPort:      core.BrutalRatePort,
-			OverrideAddress: "127.0.0.1",
-			OverridePort:    core.BrutalKeeperPort,
-		})
-	}
-	if hy2GateTarget != "" {
-		inbounds = append(inbounds, InboundConfig{
-			Type:            "direct",
-			Tag:             core.LegGateInboundTag,
-			Listen:          "127.0.0.1",
-			ListenPort:      core.LegGatePort,
-			OverrideAddress: "127.0.0.1",
-			OverridePort:    core.BrutalKeeperPort,
-		})
-		for _, target := range core.LegEgressTargets() {
-			for _, probe := range []struct {
-				tag  string
-				port int
-			}{
-				{target.RealityTag, target.RealityPort}, {target.Hy2Tag, target.Hy2Port},
-			} {
-				inbounds = append(inbounds, InboundConfig{
-					Type: "direct", Tag: probe.tag, Listen: "127.0.0.1", ListenPort: probe.port,
-					OverrideAddress: target.Host, OverridePort: 443,
-				})
-			}
-		}
-	}
-	return inbounds, proxyOutbounds, hasRateLeg
-}
-
-// buildBaseRules returns the leading infrastructure routes — sniff, DNS hijack,
-// QUIC reject — plus the brutal keeper forwarder routing when a REALITY leg exists.
-// The rate-leg rule sits before the mux channel so the non-mux dial is the one
-// that gets a fresh socket.
-func buildBaseRules(hasReality, hasRateLeg bool, hy2GateTarget string) []RouteRule {
 	rules := []RouteRule{
 		{Action: "sniff"},
 		{Protocol: "dns", IPCIDR: []string{"223.5.5.5/32", "1.1.1.1/32"}, Outbound: "direct"},
 		{Protocol: "dns", Action: "hijack-dns"},
 		{Protocol: "quic", Action: "reject"},
 	}
-	if !hasReality {
-		return rules
-	}
-	if hasRateLeg {
-		rules = append(rules, RouteRule{
-			Inbound:  []string{core.BrutalRateInboundTag},
-			Outbound: core.RealityRateLegTag,
+	forward := func(tag string, port int, host string, targetPort int, outbound string) {
+		inbounds = append(inbounds, InboundConfig{
+			Type: "direct", Tag: tag, Listen: "127.0.0.1", ListenPort: port,
+			OverrideAddress: host, OverridePort: targetPort,
 		})
+		rules = append(rules, RouteRule{Inbound: []string{tag}, Outbound: outbound})
 	}
-	rules = append(rules, RouteRule{
-		Inbound:  []string{core.BrutalInboundTag},
-		Outbound: core.RealityLegTag,
-	})
-	if hy2GateTarget != "" {
-		rules = append(rules, RouteRule{
-			Inbound:  []string{core.LegGateInboundTag},
-			Outbound: hy2GateTarget,
-		})
-		for _, target := range core.LegEgressTargets() {
-			rules = append(rules,
-				RouteRule{Inbound: []string{target.RealityTag}, Outbound: core.RealityLegTag},
-				RouteRule{Inbound: []string{target.Hy2Tag}, Outbound: hy2GateTarget},
-			)
+	for _, leg := range outbounds {
+		if leg.Tag != core.RealityLegTag {
+			continue
 		}
+		leg.Tag, leg.Multiplex = core.RealityRateLegTag, nil
+		outbounds = append(outbounds, leg)
+		forward(core.BrutalRateInboundTag, core.BrutalRatePort, "127.0.0.1", core.BrutalKeeperPort, leg.Tag)
+		forward(core.BrutalInboundTag, core.BrutalKeeperPort, "127.0.0.1", core.BrutalKeeperPort, core.RealityLegTag)
+		if hy2GateTarget != "" {
+			forward(core.LegGateInboundTag, core.LegGatePort, "127.0.0.1", core.BrutalKeeperPort, hy2GateTarget)
+			for _, target := range core.LegEgressTargets() {
+				forward(target.RealityTag, target.RealityPort, target.Host, 443, core.RealityLegTag)
+				forward(target.Hy2Tag, target.Hy2Port, target.Host, 443, hy2GateTarget)
+			}
+		}
+		break
 	}
-	return rules
+	return inbounds, rules, outbounds
 }
 
-// buildSystemRules appends VPS-IP direct bypass, catch-all private IPs,
-// geoip-cn direct, and the final proxy rule. extraVPSIPs lists additional
-// VPS IPs (other address family) that also need /32 direct rules.
-func buildSystemRules(outbound *OutboundConfig, standbyURI string, extraVPSIPs ...string) []RouteRule {
+// Only the node's individual addresses may bypass the tunnel.
+func buildSystemRules(outbounds []OutboundConfig, extraVPSIPs ...string) []RouteRule {
 	rules := []RouteRule{
 		{IPCIDR: []string{"1.1.1.1/32", "223.5.5.5/32"}, Outbound: "direct"},
 		{IPCIDR: []string{"192.168.0.0/16", "127.0.0.0/8"}, Outbound: "direct"},
 		{IPCIDR: []string{"10.0.0.0/8", "172.16.0.0/12", "169.254.0.0/16"}, Outbound: "block"},
 	}
-	// Collect all VPS IPs that need /32 direct bypass rules.
-	vpsIPs := map[string]bool{}
-	if ip := net.ParseIP(outbound.Server); ip != nil {
-		vpsIPs[ip.String()] = true
-	}
-	if standbyURI != "" {
-		if sb, err := parseServerURL(standbyURI); err == nil {
-			if ip := net.ParseIP(sb.Server); ip != nil {
-				vpsIPs[ip.String()] = true
-			}
+	var hosts []string
+	addHost := func(raw string) {
+		ip, err := netip.ParseAddr(strings.Trim(raw, "[]"))
+		if err != nil || ip.Zone() != "" {
+			return
 		}
+		ip = ip.Unmap()
+		prefix := netip.PrefixFrom(ip, ip.BitLen()).String()
+		if !slices.Contains(hosts, prefix) {
+			hosts = append(hosts, prefix)
+		}
+	}
+	for _, outbound := range outbounds {
+		addHost(outbound.Server)
 	}
 	for _, raw := range extraVPSIPs {
-		raw = strings.Trim(raw, "[]")
-		if ip := net.ParseIP(raw); ip != nil {
-			vpsIPs[ip.String()] = true
-		}
+		addHost(raw)
 	}
-	for ip := range vpsIPs {
-		rules = append(rules, RouteRule{IPCIDR: []string{ip + "/32"}, Outbound: "direct"})
+	if len(hosts) > 0 {
+		rules = append(rules, RouteRule{IPCIDR: hosts, Outbound: "direct"})
 	}
 	rules = append(rules,
 		RouteRule{IPCIDR: []string{"198.18.0.0/15"}, Outbound: "proxy"},
@@ -450,7 +364,7 @@ func buildProxyOutbounds(serverURI, standbyURI string, outbound *OutboundConfig)
 			o.Tag = core.RealityLegTag
 			standby = o
 		} else {
-			log.Printf("⚠️  standby leg ignored — %q is not a usable vless://…security=reality URI", standbyURI)
+			log.Print("⚠️  standby leg ignored — unusable REALITY URI")
 		}
 	}
 	single := func() ([]OutboundConfig, string) {

@@ -56,46 +56,34 @@ func (s Server) probeEndpoint(ctx context.Context, leg, addr string, timeout tim
 
 // firstReachable checks candidates concurrently and returns the first confirmed
 // candidate in configuration order. Cancellation invalidates all results.
-func firstReachable[T any](ctx context.Context, candidates []T, check func(context.Context, T) bool) (T, bool) {
-	ctx, cancel := context.WithCancel(ctx)
-	var pending sync.WaitGroup
-	defer func() {
-		cancel()
-		pending.Wait()
-	}()
-	type indexedResult struct {
-		i  int
-		ok bool
-	}
-	fanout := make(chan indexedResult, len(candidates))
-	for i, candidate := range candidates {
-		pending.Add(1)
-		go func(i int, candidate T) {
-			defer pending.Done()
-			fanout <- indexedResult{i, check(ctx, candidate)}
-		}(i, candidate)
-	}
-	// Wait for ALL probes — we don't want a fast-failing family (IPv4, on a
-	// route or interface that can't even bind) to short-circuit us before the
-	// other family finishes. The 2026-12-16 "static route poisoned" session
-	// showed exactly that: IPv4 probe errored in microseconds, then the
-	// serial consumer loop hit ctx.Done() before IPv6's ~150ms round trip
-	// arrived, so the function returned false even though IPv6 was fully up.
-	done := make([]bool, len(candidates))
-	for range candidates {
-		select {
-		case <-ctx.Done():
-			break
-		case r := <-fanout:
-			done[r.i] = r.ok
-		}
-	}
-	for i, ok := range done {
-		if ok {
-			return candidates[i], true
-		}
-	}
+func firstReachable[T any](parent context.Context, candidates []T, check func(context.Context, T) bool) (T, bool) {
 	var zero T
+	if parent.Err() != nil {
+		return zero, false
+	}
+	ctx, cancel := context.WithCancel(parent)
+	var pending sync.WaitGroup
+
+	// Start both families now, but consume replies in preference order.
+	// A slow secondary cannot delay a successful primary. A quick failure
+	// on the primary still leaves the secondary its full probe budget.
+	replies := make([]chan bool, len(candidates))
+	for i, candidate := range candidates {
+		replies[i] = make(chan bool, 1)
+		pending.Go(func() { replies[i] <- check(ctx, candidate) })
+	}
+	winner := -1
+	for i, reply := range replies {
+		if <-reply {
+			winner = i
+			break
+		}
+	}
+	cancel()
+	pending.Wait()
+	if winner >= 0 && parent.Err() == nil {
+		return candidates[winner], true
+	}
 	return zero, false
 }
 
@@ -113,42 +101,49 @@ var probeRoundTimeouts = []time.Duration{800 * time.Millisecond, 1500 * time.Mil
 func selectStartupPaths(ctx context.Context, srv Server, probe func(context.Context, string, string, time.Duration) (time.Duration, utils.ProbeVerdict, error)) (startupPaths, error) {
 	var paths startupPaths
 	hy2, reality := wantsLegs(srv)
-	confirmed := false
-	for _, leg := range []struct {
-		name string
-		want bool
-		path *nodeEndpoint
-	}{{"hy2", hy2, &paths.hy2}, {"reality", reality, &paths.reality}} {
-		if !leg.want {
-			continue
-		}
-		candidates, err := srv.endpoints(leg.name)
+	var udp, tcp []nodeEndpoint
+	var err error
+	if hy2 {
+		udp, err = srv.endpoints("hy2")
 		if err != nil {
 			return startupPaths{}, err
 		}
-		var picked nodeEndpoint
-		ok := false
+	}
+	if reality {
+		tcp, err = srv.endpoints("reality")
+		if err != nil {
+			return startupPaths{}, err
+		}
+	}
+
+	pick := func(leg string, candidates []nodeEndpoint) (nodeEndpoint, bool) {
 		for _, timeout := range probeRoundTimeouts {
-			picked, ok = firstReachable(ctx, candidates, func(ctx context.Context, candidate nodeEndpoint) bool {
-				_, verdict, _ := probe(ctx, leg.name, candidate.addr, timeout)
+			picked, ok := firstReachable(ctx, candidates, func(ctx context.Context, candidate nodeEndpoint) bool {
+				_, verdict, _ := probe(ctx, leg, candidate.addr, timeout)
 				return verdict == utils.ProbeAlive
 			})
 			if ok {
-				break
+				return picked, true
 			}
 		}
-		if ok {
-			confirmed = true
-		} else {
-			// Keep the recovery leg configured when its sibling can start.
-			picked = candidates[0]
-		}
-		*leg.path = picked
+		// Keep the recovery leg configured if only its sibling answers.
+		return candidates[0], false
 	}
+
+	// A silent UDP path must not consume the TCP path's retry window.
+	var pending sync.WaitGroup
+	var udpOK, tcpOK bool
+	if hy2 {
+		pending.Go(func() { paths.hy2, udpOK = pick("hy2", udp) })
+	}
+	if reality {
+		paths.reality, tcpOK = pick("reality", tcp)
+	}
+	pending.Wait()
 	if err := ctx.Err(); err != nil {
 		return startupPaths{}, err
 	}
-	if !confirmed {
+	if !udpOK && !tcpOK {
 		return startupPaths{}, fmt.Errorf("no reachable protocol endpoint for %s", srv.Name)
 	}
 	return paths, nil
