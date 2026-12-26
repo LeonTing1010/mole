@@ -147,13 +147,12 @@ type Supervisor struct {
 	// local link, so the suspension is logged once per stretch.
 	dialsPaused bool
 
-	// linkPoke carries "the local address changed, re-dial now" from the link
-	// watcher to the keepalive. Buffered so the watcher never blocks and a
-	// second change while one is queued collapses into the same re-dial.
-	linkPoke chan struct{}
-
-	stopCh chan struct{}
-	doneCh chan struct{}
+	// Coalesce restarts. Restore the selector before prompting a new beat.
+	schedulerPoke chan struct{}
+	linkPoke      chan struct{}
+	stopOnce      sync.Once
+	stopCh        chan struct{}
+	doneCh        chan struct{}
 }
 
 // SupervisorOpts controls the supervisor's probe cadence. Zero values get sane defaults.
@@ -313,6 +312,7 @@ func NewSupervisor(configPath, serverName string, opts SupervisorOpts) *Supervis
 // Run blocks, starting sing-box and the probe loop until Stop() is called.
 // Returns when both goroutines have exited.
 func (s *Supervisor) Run(ctx context.Context) error {
+	defer close(s.doneCh)
 	if err := Start(s.configPath); err != nil {
 		return fmt.Errorf("initial sing-box start: %w", err)
 	}
@@ -359,122 +359,53 @@ func (s *Supervisor) Run(ctx context.Context) error {
 		log.Printf("destroy-on-lid-close: OFF (%s) — the server bills until destroyed, shutting the lid will not stop it", reason)
 	}
 
-	var wg sync.WaitGroup
-	// +1 = 规则热更监听（见 ruleswatch.go）：改 custom-rules.json 即时生效，
-	// 无需任何命令、不重启进程、不断 TUN。
-	// +1 = 本机上行地址监听（见 runLinkWatch）：macOS 自己重连 Wi-Fi 换 IP 后
-	// 立刻重拨，不等 keepalive 的下一拍。
-	// +1 = the gateway echo (runLinkProbe): the one instrument on this side of
-	// the Wi-Fi, which is where a third of the bad minutes turned out to be.
-	n := 6
-	if s.directDomains != nil {
-		n++
-	}
 	if scheduleOn {
-		n++
+		s.schedulerPoke = make(chan struct{}, 1)
 	}
-	if sleepOn {
-		n++
-	}
-	wg.Add(n)
-
-	// Goroutine A: keep sing-box alive.
-	go func() {
-		defer wg.Done()
-		defer recoverPanic("singbox-lifecycle")
-		s.runLifecycle(ctx)
-	}()
-
-	// Goroutine A2: watch custom-rules.json and recompile the domain rule-sets
-	// in place. sing-box watches those files itself, so a domain change lands
-	// without a reconnect — no TUN teardown, no kill-switch gap, no dropped
-	// connections. Scope and limits: config/hotrules.go.
-	go func() {
-		defer wg.Done()
-		defer recoverPanic("rules-watch")
-		s.watchRules(ctx)
-	}()
-
-	// Goroutine B: probe VPS health for status reporting.
-	go func() {
-		defer wg.Done()
-		defer recoverPanic("health-probe")
-		s.runProbe(ctx)
-	}()
-
-	// Goroutine C: keep the hy2/QUIC tunnel warm with low-frequency in-tunnel
-	// traffic so it doesn't idle out (the bug where the connection went dead
-	// until `mole status` accidentally revived it by fetching the exit IP).
-	go func() {
-		defer wg.Done()
-		defer recoverPanic("keepalive")
-		s.runKeepalive(ctx)
-	}()
-
-	// Goroutine C2: watch this machine's uplink address. macOS re-associates
-	// Wi-Fi on its own; every session bound to the old address dies with it, and
-	// waiting for the next keepalive beat to notice turned a few seconds of link
-	// loss into 30–80s of dark tunnel.
-	go func() {
-		defer wg.Done()
-		defer recoverPanic("link-watch")
-		s.runLinkWatch(ctx)
-	}()
-
-	// Goroutine C3: echo the default gateway and keep the local-link verdict.
-	go func() {
-		defer wg.Done()
-		defer recoverPanic("link-probe")
-		s.runLinkProbe(ctx)
-	}()
-
-	// Goroutine A3 (optional): keep the PF direct-exemption table in step with
-	// what the direct rules actually dial. Without it every foreign domain
-	// carrying "outbound": "direct" is silently dropped by our own kill switch
-	// — see core/directexempt.go and utils/directexempt.go.
-	if s.directDomains != nil {
-		go func() {
-			defer wg.Done()
-			defer recoverPanic("direct-exempt")
-			s.runDirectExempt(ctx)
-		}()
-	}
-
-	// Goroutine D (optional): drive the Brutal ceiling — follow the local clock
-	// between peak/off-peak profiles so a single fixed rate can't flood the path
-	// at peak or throttle it off-peak, unless a manual pin overrides it.
-	if scheduleOn {
-		go func() {
-			defer wg.Done()
-			defer recoverPanic("bandwidth-scheduler")
-			s.runBandwidthScheduler(ctx)
-		}()
-	}
-
-	// Goroutine E (optional): destroy the server on the way into sleep, so a
-	// laptop that has been shut for the night is not billing for a tunnel
-	// nobody can be using.
-	if sleepOn {
-		go func() {
-			defer wg.Done()
-			defer recoverPanic("sleep-destroy")
-			s.runSleepDestroy(ctx)
-		}()
-	}
-
-	wg.Wait()
-	close(s.doneCh)
+	s.runWorkers(ctx, sleepOn)
 	return nil
 }
 
-// Stop signals both goroutines to wind down and stops sing-box.
-func (s *Supervisor) Stop() {
-	select {
-	case <-s.stopCh:
-	default:
-		close(s.stopCh)
+// The supervisor can stop internally as well as through its parent's context.
+// Cancel all workers, including those that only watch ctx, before joining.
+func (s *Supervisor) runWorkers(parent context.Context, sleepOn bool) {
+	ctx, cancel := context.WithCancel(parent)
+	var wg sync.WaitGroup
+	start := func(name string, run func(context.Context)) {
+		wg.Go(func() {
+			defer recoverPanic(name)
+			run(ctx)
+		})
 	}
-	_ = Stop()
+	start("singbox-lifecycle", s.runLifecycle)
+	start("rules-watch", s.watchRules)
+	start("health-probe", s.runProbe)
+	start("keepalive", s.runKeepalive)
+	start("link-watch", s.runLinkWatch)
+	start("link-probe", s.runLinkProbe)
+	if s.directDomains != nil {
+		start("direct-exempt", s.runDirectExempt)
+	}
+	if s.schedulerPoke != nil {
+		start("bandwidth-scheduler", s.runBandwidthScheduler)
+	}
+	if sleepOn {
+		start("sleep-destroy", s.runSleepDestroy)
+	}
+	select {
+	case <-ctx.Done():
+	case <-s.stopCh:
+	}
+	cancel()
+	wg.Wait()
+}
+
+// Stop also runs on internal shutdown, which may coincide with a signal.
+func (s *Supervisor) Stop() {
+	s.stopOnce.Do(func() {
+		close(s.stopCh)
+		_ = Stop()
+	})
 }
 
 // Done returns a channel closed when Run has fully returned.
@@ -516,10 +447,29 @@ func (s *Supervisor) runLifecycle(ctx context.Context) {
 				log.Printf("restart failed: %v", err)
 				continue
 			}
-			s.resetKeepaliveCount()
-			_ = utils.WriteState(s.snapshot())
+			s.afterEngineRestart()
 			log.Printf("sing-box restarted")
 		}
+	}
+}
+
+func (s *Supervisor) afterEngineRestart() {
+	s.resetKeepaliveCount()
+	_ = utils.WriteState(s.snapshot())
+	if s.schedulerPoke != nil {
+		select {
+		case s.schedulerPoke <- struct{}{}:
+		default:
+		}
+		return
+	}
+	s.pokeKeepalive()
+}
+
+func (s *Supervisor) pokeKeepalive() {
+	select {
+	case s.linkPoke <- struct{}{}:
+	default:
 	}
 }
 
@@ -790,6 +740,7 @@ func (s *Supervisor) runKeepalive(ctx context.Context) {
 		return
 	case <-s.stopCh:
 		return
+	case <-s.linkPoke:
 	case <-time.After(jitter):
 	}
 
@@ -808,10 +759,8 @@ func (s *Supervisor) runKeepalive(ctx context.Context) {
 		case <-s.stopCh:
 			return
 		case <-s.linkPoke:
-			// The local address just changed. Every established session is bound
-			// to an address that no longer exists, so beat now instead of waiting
-			// out the rest of the tick: the request is what makes sing-box notice
-			// and re-dial.
+			lastFreshDial = time.Time{}
+			t.Reset(s.keepaliveEvery)
 		case <-t.C:
 		}
 	}
@@ -850,8 +799,7 @@ func (s *Supervisor) shouldSampleFreshDial(last time.Time) bool {
 	return last.IsZero() || time.Since(last) >= interval
 }
 
-// runLinkWatch notices when this machine's physical uplink address changes and
-// pokes the keepalive to re-dial immediately.
+// runLinkWatch restarts the engine when the physical uplink address changes.
 //
 // Why it exists: macOS releases and re-acquires the DHCP lease on its own —
 // when symptomsd decides an interface has stalled it re-associates Wi-Fi, which
@@ -882,55 +830,23 @@ func (s *Supervisor) runLinkWatch(ctx context.Context) {
 			continue
 		}
 		s.invalidateLocalLink()
-		restartEngine := false
-		switch {
-		case now == "":
-			log.Printf("uplink lost (was %s) — the tunnel cannot recover until it returns; this is local, not the path", last)
-		case last == "":
-			log.Printf("uplink back (%s) — re-dialing the tunnel", now)
-			restartEngine = true
-		default:
-			log.Printf("uplink changed (%s → %s) — sessions are bound to the old address; re-dialing", last, now)
-			restartEngine = true
+		if now == "" {
+			log.Printf("uplink lost (was %s) — waiting for a local address", last)
+			last = now
+			continue
 		}
-		if last == "" && now != "" {
-			// A dark wake joins Wi-Fi seconds after it starts, often after the
-			// tick that would have retried an owed destroy has already found
-			// no link and gone back to waiting. This is the moment the destroy
-			// can actually reach Vultr; don't leave it to the next tick.
+		if last == "" {
 			go s.reconcileLidDebt("uplink back")
 		}
+		// macOS can retain a stale source IP on the node's host route even
+		// across an engine restart. Clear it before recreating bound sockets.
+		log.Printf("uplink changed (%s → %s) — clearing stale VPS routes, then restarting sing-box", last, now)
 		last = now
-		if restartEngine {
-			// sing-box's TCP and UDP sockets are bound to the old source address
-			// the kernel cached at connect time. A new address kills every write
-			// attempt with `can't assign requested address`, but the engine has
-			// no way to know it should tear those sockets down. The keepalive
-			// poke is not enough — it rides the same dead sockets. Restarting
-			// is the only reliable fix; runLifecycle backoffs 1s and brings it
-			// back before the next keepalive tick.
-			//
-			// But sing-box also adds a host route for the VPS IP so its own
-			// egress bypasses the TUN it creates (e.g. "64.176.229.115 →
-			// 192.168.1.1 IFSCOPE en0"). macOS caches the source-IP association
-			// on that route across DHCP changes — so sing-box restarted alone
-			// still leaves a stale route causing every subsequent dial to write
-			// from the old address and blow up in the same way. Wipe the host
-			// routes for known VPS IPs first; sing-box will re-add them with the
-			// right source on startup.
-			log.Printf("uplink address changed — clearing stale VPS routes, then restarting sing-box")
-			s.flushVPSRoutes()
-			if err := Stop(); err != nil {
-				log.Printf("engine stop failed during uplink recovery: %v", err)
-			}
-			continue // runLifecycle picks up ExitChan and restarts
+		s.flushVPSRoutes()
+		if err := Stop(); err != nil {
+			log.Printf("engine stop failed during uplink recovery: %v", err)
 		}
-		if now != "" {
-			select {
-			case s.linkPoke <- struct{}{}:
-			default: // a poke is already queued; one re-dial covers both
-			}
-		}
+		// runLifecycle prompts the monitors once the new engine is ready.
 	}
 }
 
@@ -1844,6 +1760,12 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 			return
 		case <-s.stopCh:
 			return
+		case <-s.schedulerPoke:
+			// The replacement engine starts from its config. Neither the
+			// old selector nor pacing confirmation describes this session.
+			applied, pushedAt = "", time.Time{}
+			apply(s.probeGeneration.Load())
+			s.pokeKeepalive()
 		case <-startupTick:
 			startupTick = nil
 			if !s.startupTuneActive(utils.ReadLeg()) {
