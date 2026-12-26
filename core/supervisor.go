@@ -1858,9 +1858,9 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 			}
 			before := gov.Rate()
 			complete := gov.sampleCycle(phyRate, measure, declare)
-			lock.Close()
 			trigger.recordComparison(complete)
 			apply(generation)
+			lock.Close()
 			reduced := gov.Rate() < before
 			if (complete || reduced) && pushedRate == gov.Rate() && unconfirmed == 0 && network != "" &&
 				network == RealityNetworkKey(ctx) && pathStable() {

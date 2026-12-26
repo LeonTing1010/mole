@@ -341,7 +341,7 @@ func runDaemon() error {
 	realityStart := srv.RealityDownMbps
 	if srv.RealityRateAuto && realityStart > 0 && srv.hasStandbyLeg() {
 		ceiling := srv.Schedule().RealityRateCeiling(realityStart)
-		network := core.RealityNetworkKey(context.Background())
+		network := core.RealityNetworkKey(ctx)
 		if saved := utils.ReadTunedRealityRate(srv.Name, network, realityStart); saved > 0 && saved <= ceiling {
 			realityStart = saved
 		}
@@ -432,7 +432,7 @@ func runDaemon() error {
 	// confirmation before changing anything on a fresh node.
 	var tune sync.WaitGroup
 	tuneCtx, stopTune := context.WithCancel(ctx)
-	if tuneOnStart && srv.BrutalGain == 0 {
+	if tuneOnStart && srv.BrutalGain == 0 && srv.hasStandbyLeg() {
 		tune.Go(func() {
 			url := fmt.Sprintf("http://127.0.0.1:%d", core.BrutalKeeperPort)
 			result, err := tuneGain(tuneCtx, url, srv, true)

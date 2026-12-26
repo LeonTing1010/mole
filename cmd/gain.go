@@ -227,6 +227,9 @@ func runGainTune(_ *cobra.Command, args []string) error {
 	if stateErr != nil || st.PID <= 0 || !utils.IsRunning(st.PID) || st.Server != srv.Name {
 		return fmt.Errorf("gain-tune: requested node %q must match the running daemon; use it and run mole up first", srv.Name)
 	}
+	if !srv.hasStandbyLeg() {
+		return fmt.Errorf("gain-tune requires a dual-transport node with a REALITY keeper forwarder")
+	}
 	keeperURL := fmt.Sprintf("http://127.0.0.1:%d", core.BrutalKeeperPort)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
