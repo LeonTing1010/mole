@@ -19,8 +19,11 @@ func (cfg *SingboxConfig) EnableInteractive(webTag string) {
 		if o.Type != "hysteria2" || core.BandwidthRungMbps(o.Tag) == 0 || core.InteractiveUp(o.Tag) != 0 {
 			continue
 		}
-		for _, limited := range []bool{false, true} {
-			r := core.InteractiveRate(o.DownMbps, o.UpMbps, limited)
+		for _, r := range []core.BulkRate{
+			core.InteractiveRate(o.DownMbps, o.UpMbps, false),
+			core.InteractiveRate(o.DownMbps, o.UpMbps, true),
+			core.SharedUploadRate(o.DownMbps, o.UpMbps),
+		} {
 			if r.Tag == "" {
 				continue
 			}

@@ -27,7 +27,7 @@ func TestWebFollowsVerifiedHY2(t *testing.T) {
 	probe.Store("proxy-bw-200-u13")
 	main.Store("proxy-bw-200")
 	web.Store(ProxySelectorTag)
-	var failing, stuck, busy atomic.Bool
+	var failing, stuck, busy, slower atomic.Bool
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/traffic" {
 			n := 0
@@ -42,7 +42,13 @@ func TestWebFollowsVerifiedHY2(t *testing.T) {
 				http.Error(w, "failed", 503)
 				return
 			}
-			ms := 100
+			ms := 150
+			if strings.Contains(r.URL.Path, "web-test") {
+				ms = 85
+				if slower.Load() {
+					ms = 640
+				}
+			}
 			if busy.Load() && !strings.Contains(r.URL.Path, "web-test") {
 				ms = 420
 			}
@@ -100,6 +106,18 @@ func TestWebFollowsVerifiedHY2(t *testing.T) {
 		t.Fatal("false ack enabled web")
 	}
 	stuck.Store(false)
+	slower.Store(true)
+	tick("proxy-bw-200")
+	busy.Store(true)
+	tick("proxy-bw-200")
+	tick("proxy-bw-200-u13-shared")
+	if web.Load() != ProxySelectorTag {
+		t.Fatal("slower web session occupied bandwidth")
+	}
+	busy.Store(false)
+	main.Store("proxy-bw-200")
+	s.linkGeneration.Add(1)
+	slower.Store(false)
 	tick("proxy-bw-200-u26")
 	if web.Load() != "web-test" {
 		t.Fatal(web.Load())
@@ -111,7 +129,7 @@ func TestWebFollowsVerifiedHY2(t *testing.T) {
 	if s.rateTag(set, 150) != "proxy-bw-150-u10" {
 		t.Fatal("neighbor lost upload policy")
 	}
-	if !s.compareRungs(ctx, set, 0, 200, 150, func(context.Context, int) (governorSample, error) {
+	if !s.compareRungs(ctx, set, s.linkGeneration.Load(), 200, 150, func(context.Context, int) (governorSample, error) {
 		if probe.Load() == "proxy-bw-150-u10" {
 			return governorSample{19, time.Millisecond * 110}, nil
 		}
@@ -126,6 +144,7 @@ func TestWebFollowsVerifiedHY2(t *testing.T) {
 	if s.ladderTarget() != "proxy-bw-200" {
 		t.Fatal("stale upload history")
 	}
+	main.Store("proxy-bw-200")
 	tick("proxy-bw-200-u26")
 	failing.Store(true)
 	tick("proxy-bw-200")
@@ -138,4 +157,44 @@ func TestWebFollowsVerifiedHY2(t *testing.T) {
 		t.Fatal(err)
 	}
 	tick("proxy-bw-200")
+}
+
+// Why: One lucky probe must not justify taking capacity from an active
+// download. Missing and marginal samples never trigger a split. (Quality / delay, P1)
+func TestWebRequiresBothWins(t *testing.T) {
+	for _, tc := range []struct {
+		main, web    int
+		active, want bool
+	}{
+		{500, 401, false, false}, {100, 61, false, false}, {100, 60, false, true},
+		{200, 0, false, false}, {200, 230, true, true}, {200, 241, true, false},
+		{1500, 1100, true, false}, {0, 100, true, false},
+	} {
+		if got := betterWeb(tc.main, tc.web, tc.active); got != tc.want {
+			t.Fatal(tc)
+		}
+	}
+	var calls atomic.Int32
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/traffic":
+			fmt.Fprint(w, `{"up":0,"down":8000000}{"up":0,"down":6000000}`)
+		case "/proxies/web-test/delay":
+			if calls.Add(1) == 1 {
+				fmt.Fprint(w, `{"delay":70}`)
+			} else {
+				fmt.Fprint(w, `{"delay":180}`)
+			}
+		case "/proxies/proxy-bw-200/delay":
+			fmt.Fprint(w, `{"delay":200}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer api.Close()
+	s := &Supervisor{clash: NewClashClient(api.Listener.Addr().String()), webTag: "web-test"}
+	kind, ms, win := s.pathSample(context.Background(), "proxy-bw-200", false)
+	if win || kind != unknownLoad || ms != 200 || calls.Load() != 2 {
+		t.Fatal(win, kind, ms, calls.Load())
+	}
 }

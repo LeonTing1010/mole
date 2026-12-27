@@ -69,21 +69,44 @@ func (u *uploadControl) record(now time.Time, kind loadKind, ms int) {
 	}
 }
 
-// Observe a small request on the busy member, never generate upload
-// traffic or retain hostnames. Avoid bulk comparisons on a degraded link.
-func (s *Supervisor) uploadSample(ctx context.Context, member string) (loadKind, int) {
-	if !s.bulkReady() {
-		return unknownLoad, 0
-	}
-	var delay int
-	kind := s.trafficWindow(ctx, func() {
-		ms, err := s.clash.TestDelay(member, s.probeURL, 1800)
-		if err == nil {
-			delay = ms
+// Check the same small resource concurrently. A cold connection or a
+// single lucky response cannot win the independent bandwidth reservation.
+func (s *Supervisor) webDelays(member string) (main, web int) {
+	delay := func(tag string) int {
+		ms, err := s.clash.TestDelay(tag, s.probeURL, 1800)
+		if err != nil {
+			return 0
 		}
-	})
-	if !s.bulkReady() {
-		return unknownLoad, 0
+		return ms
 	}
-	return kind, delay
+	result := make(chan int, 1)
+	go func() { result <- delay(s.webTag) }()
+	main = delay(member)
+	return main, <-result
+}
+
+func betterWeb(main, web int, active bool) bool {
+	if main <= 0 || web <= 0 || web > utils.DialSlowMs {
+		return false
+	}
+	margin := max(40, main/5)
+	if active {
+		return web <= main+margin
+	}
+	return web <= main-margin
+}
+
+// Aggregate byte rates classify the primary delay for upload control.
+// Downloads and mixed windows may qualify web service but never cut upload.
+func (s *Supervisor) pathSample(ctx context.Context, tag string, active bool) (loadKind, int, bool) {
+	var ms, web int
+	kind := s.trafficWindow(ctx, func() { ms, web = s.webDelays(tag) })
+	if !betterWeb(ms, web, active) {
+		return kind, ms, false
+	}
+	if active {
+		return kind, ms, true
+	}
+	next, trial := s.webDelays(tag)
+	return kind, ms, betterWeb(next, trial, false)
 }

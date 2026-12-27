@@ -53,8 +53,10 @@ func runInteractive(_ *cobra.Command, args []string) error {
 		fmt.Println("Live: interactive selector unavailable")
 		return nil
 	}
-	if up := core.InteractiveUp(member); up > 0 && strings.HasPrefix(web, "web-") {
+	if up := core.InteractiveUp(member); core.SplitMember(member) && strings.HasPrefix(web, "web-") {
 		fmt.Printf("Live: HY2 aggregate %d/%d Mbps, including web %d/%d Mbps (down/up)\n", core.BandwidthRungMbps(member), up, core.WebDown, core.WebUp)
+	} else if up > 0 && !core.SplitMember(member) && web == core.ProxySelectorTag {
+		fmt.Printf("Live: shared HY2 %d/%d Mbps (down/up)\n", core.BandwidthRungMbps(member), up)
 	} else if web == core.ProxySelectorTag {
 		fmt.Println("Live: sharing the primary path")
 	} else {

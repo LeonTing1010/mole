@@ -48,14 +48,15 @@ func parseMember(tag string) (int, int) {
 	if !split {
 		return down, 0
 	}
-	up, err := strconv.Atoi(u)
-	if err != nil || up <= WebUp || down <= WebDown || tag != fmt.Sprintf("proxy-bw-%d-u%d", down, up) {
+	raw, _ := strings.CutSuffix(u, "-shared")
+	up, err := strconv.Atoi(raw)
+	if err != nil || up <= WebUp || down <= WebDown || d != strconv.Itoa(down) || raw != strconv.Itoa(up) {
 		return 0, 0
 	}
 	return down, up
 }
 
-// InteractiveUp returns the aggregate declared upload for a split pair.
+// InteractiveUp returns the aggregate declared upload for a tuned member.
 // A legacy tag carries no upload information.
 func InteractiveUp(tag string) int {
 	_, up := parseMember(tag)
@@ -266,4 +267,17 @@ func (s BandwidthSchedule) RungUp(down int) int {
 		}
 	}
 	return 1
+}
+
+// SharedUploadRate lowers only the upload without reserving a web session.
+func SharedUploadRate(down, up int) BulkRate {
+	r := InteractiveRate(down, up, true)
+	if r.Tag == "" {
+		return r
+	}
+	return BulkRate{r.Tag + "-shared", down, up / 2}
+}
+
+func SplitMember(tag string) bool {
+	return InteractiveUp(tag) > 0 && !strings.HasSuffix(tag, "-shared")
 }

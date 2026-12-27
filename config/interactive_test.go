@@ -41,6 +41,9 @@ func TestInteractivePreservesDecisions(t *testing.T) {
 	if out[core.WebSelector].Default != "proxy" || out["web-test"].UpMbps != 3 || out["web-test"].DownMbps != 20 || out["web-test"].TLS != base.TLS {
 		t.Fatal("web path")
 	}
+	if o := out["proxy-bw-200-u13-shared"]; o.DownMbps != 200 || o.UpMbps != 13 {
+		t.Fatal("upload-only setting lost downlink")
+	}
 	for _, tag := range []string{"proxy-bw-200-u26", "proxy-bw-200-u13"} {
 		member := out[tag]
 		if member.DownMbps != 180 || member.UpMbps != core.InteractiveUp(tag)-3 || member.TLS != base.TLS || member.Password != base.Password {

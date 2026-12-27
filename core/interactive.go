@@ -14,6 +14,7 @@ import (
 type webProfile struct {
 	link       uint64
 	seed, down int
+	active     bool
 	upload     uploadControl
 }
 
@@ -21,7 +22,15 @@ func (s *Supervisor) rateTag(setting utils.CeilingSetting, down int) string {
 	p := s.web.Load()
 	if p != nil && p.link == s.linkGeneration.Load() && p.seed == setting.Down && setting.Tune &&
 		s.electedHy2() && s.adaptiveEnabled() && utils.InteractiveEnabled() {
-		if r := InteractiveRate(down, s.schedule.RungUp(down), p.upload.limited); r.Tag != "" {
+		up := s.schedule.RungUp(down)
+		r := InteractiveRate(down, up, p.upload.limited)
+		if !p.active {
+			if !p.upload.limited {
+				return BandwidthRungTag(down)
+			}
+			r = SharedUploadRate(down, up)
+		}
+		if r.Tag != "" {
 			return r.Tag
 		}
 	}
@@ -45,27 +54,29 @@ func (s *Supervisor) webTarget(ctx context.Context, now time.Time, setting utils
 		InteractiveRate(down, s.schedule.RungUp(down), false).Tag == "" || !valid() {
 		return drop()
 	}
-	delay, err := s.clash.TestDelay(s.webTag, s.probeURL, 1800)
-	if err != nil || delay <= 0 || delay > utils.DialSlowMs || !valid() {
-		return drop()
-	}
 	next := webProfile{link: link, seed: setting.Down, down: down}
 	if prev := s.web.Load(); prev != nil && prev.link == link && prev.seed == setting.Down {
 		next.upload.limited, next.upload.changed = prev.upload.limited, prev.upload.changed
 		if prev.down == down {
-			next.upload = prev.upload
-			tag := s.rateTag(setting, down)
-			if now.Sub(next.upload.last) >= 45*time.Second && s.clash.selected(ctx, ProxySelectorTag, tag) {
-				kind, ms := s.uploadSample(ctx, tag)
-				if !valid() || !s.clash.selected(ctx, ProxySelectorTag, tag) {
-					return drop()
-				}
-				next.upload.record(now, kind, ms)
-				if next.upload.limited != prev.upload.limited {
-					log.Printf("HY2 upload pressure: limited=%t, idle=%d ms, sample=%d ms", next.upload.limited, next.upload.baseline, ms)
-				}
+			next.upload, next.active = prev.upload, prev.active
+			if now.Sub(prev.upload.last) < 45*time.Second {
+				return s.rateTag(setting, down)
 			}
 		}
+	}
+	tag := s.rateTag(setting, down)
+	if !s.bulkReady() || !s.clash.selected(ctx, ProxySelectorTag, tag) {
+		return drop()
+	}
+	kind, ms, active := s.pathSample(ctx, tag, next.active)
+	if !valid() || !s.bulkReady() || !s.clash.selected(ctx, ProxySelectorTag, tag) {
+		return drop()
+	}
+	wasLimited := next.upload.limited
+	next.upload.record(now, kind, ms)
+	next.active = active
+	if next.upload.limited != wasLimited {
+		log.Printf("HY2 upload pressure: limited=%t, idle=%d ms, sample=%d ms", next.upload.limited, next.upload.baseline, ms)
 	}
 	s.web.Store(&next)
 	return s.rateTag(setting, down)
@@ -98,7 +109,7 @@ func (c *ClashClient) setWeb(parent context.Context, member string) error {
 // control path must never veto an emergency change to the primary.
 func (s *Supervisor) setMain(ctx context.Context, member string, change bool) error {
 	c := s.clash
-	split := InteractiveUp(member) > 0
+	split := SplitMember(member)
 	if s.webTag != "" && !split {
 		if err := c.setWeb(ctx, ProxySelectorTag); err != nil {
 			log.Printf("interactive: follow primary: %v", err)

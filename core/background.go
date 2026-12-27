@@ -72,7 +72,7 @@ func (s *Supervisor) trafficWindow(parent context.Context, between func()) loadK
 		kind := classifyTraffic(*rate.Up, *rate.Down)
 		if i == 0 {
 			first = kind
-			if first == unknownLoad || (between == nil && first != idleLink) {
+			if between == nil && first != idleLink {
 				return unknownLoad
 			}
 			if between != nil {

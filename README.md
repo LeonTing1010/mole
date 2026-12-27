@@ -223,8 +223,11 @@ before a normal start. Run `mole interactive` to distinguish the saved
 preference from live selectors. `mole interactive off` requests a return to
 the shared connection on the next scheduler tick.
 
-When healthy HY2 is elected at 80/10 Mbps or above, Mole reserves 20/3
-Mbps of that rung for a separate HY2 session. At 200/26 the bulk session
+On healthy, elected HY2 at 80/10 Mbps or above, Mole checks both sessions
+against the same small URL. Web isolation requires two wins by at least
+40 ms and 20% each. A failed check or a slowdown beyond the larger of
+40 ms and 20% returns web traffic to the main path. Only while split,
+Mole reserves 20/3 Mbps for web traffic. At 200/26 the bulk session
 gets 180/23. These are congestion control settings, not measured speeds
 or a hard cap across old and new flows. Only already proxied TCP ports
 80 and 443 on the following domain suffixes qualify.
@@ -242,7 +245,8 @@ the bulk session between two aggregate traffic readings. It requires
 at least 256 KiB/s upstream and at most a quarter as much downstream in
 both readings. Two consecutive delays at least twice a recent quiet
 baseline and at least 150 ms higher halve the aggregate upload setting
-without changing the download rung. After five minutes, three healthy
+without changing the download rung, even if both paths still share one
+connection. After five minutes, three healthy
 upload samples can restore it. A healthy idle reading after 15 minutes
 also releases the limit. No synthetic upload runs in the daemon.
 
