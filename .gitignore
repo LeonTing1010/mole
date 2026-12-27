@@ -1,7 +1,11 @@
 /target
 .DS_Store
-.claude/skills
-.agents/skills/
+/.claude/
+/.agents/skills/*
+!/.agents/skills/constraint-driven-development/
+!/.agents/skills/run-task/
+!/.agents/skills/verify/
+!/.agents/skills/writing-plans/
 .mcp.json
 CLAUDE.md
 /mole
