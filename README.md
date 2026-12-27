@@ -216,6 +216,36 @@ The optional REALITY rate governor is independent and remains opt-in. The old
 version starts. Existing connections retain their transport when the selector
 changes.
 
+### Optional web isolation
+
+Enable `mole interactive on` with `mole leg adaptive` and `mole ceiling tune`
+before a normal start. Run `mole interactive` to distinguish the saved
+preference from live selectors. `mole interactive off` requests a return to
+the shared connection on the next scheduler tick.
+
+When healthy HY2 is elected at 80/10 Mbps or above, Mole reserves 20/3
+Mbps of that rung for a separate HY2 session. At 200/26 the bulk session
+gets 180/23. These are congestion control settings, not measured speeds
+or a hard cap across old and new flows. Only already proxied TCP ports
+80 and 443 on the following domain suffixes qualify.
+
+- Chat and API traffic on chatgpt.com, openai.com, oaistatic.com,
+  claude.ai and anthropic.com
+- Search on www.google.com, www.bing.com and duckduckgo.com
+
+Large transfers on the same sites share the web session. Existing
+connections continue on their original path. A failed web check, a
+manual pin or an emergency handoff returns new requests to the main path.
+
+At most once per minute the scheduler measures a small request through
+the bulk session between two aggregate traffic readings. It requires
+at least 256 KiB/s upstream and at most a quarter as much downstream in
+both readings. Two consecutive delays at least twice a recent quiet
+baseline and at least 150 ms higher halve the aggregate upload setting
+without changing the download rung. After five minutes, three healthy
+upload samples can restore it. A healthy idle reading after 15 minutes
+also releases the limit. No synthetic upload runs in the daemon.
+
 ### TCP Brutal congestion control
 
 On the REALITY path the optional [tcp-brutal](https://github.com/apernet/tcp-brutal)

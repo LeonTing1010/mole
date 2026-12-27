@@ -236,6 +236,7 @@ func saveStartupConfig(paths startupPaths, path string, check func(string) error
 	}
 	if utils.ReadCeilingSetting().Tune {
 		cfg.EnableStartupTune()
+		cfg.EnableInteractive(paths.webTag)
 	}
 	if err := config.Validate(cfg); err != nil {
 		return fmt.Errorf("config validation failed: %w", err)
@@ -276,6 +277,7 @@ func runDaemon() error {
 	if err != nil {
 		return err
 	}
+	paths.webTag = paths.interactiveTag(srv.Schedule())
 	cfgPath := utils.SingboxConfigPath()
 	if err := saveStartupConfig(paths, cfgPath, core.PreflightEngine, srv.IP, srv.IPv6); err != nil {
 		return err
@@ -368,6 +370,7 @@ func runDaemon() error {
 		// The daemon builds the selector and the probe targets together.
 		HasRealityLeg:   srv.hasStandbyLeg(),
 		VerifyLegEgress: srv.hasStandbyLeg(),
+		WebTag:          paths.webTag,
 		// For the out-of-tunnel TCP probe that separates "the node refuses the
 		// port" from "the path drops it" when the leg is being re-tested.
 		RealityAddr: paths.reality.addr,

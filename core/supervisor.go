@@ -43,6 +43,7 @@ type Supervisor struct {
 	// connections are never torn down.
 	schedule BandwidthSchedule
 	rung     atomic.Pointer[adaptiveRung]
+	web      atomic.Pointer[webProfile]
 	// realityRateMbps overrides the shared ladder rate for node-side TCP Brutal.
 	// Zero preserves the shared rate used by older server entries.
 	realityRateMbps  int
@@ -143,6 +144,7 @@ type Supervisor struct {
 	legProbeFn func(port, timeoutMs int) (time.Duration, error)
 	// Enabled only with the transport-bound external forwarders in the config.
 	verifyLegEgress           bool
+	webTag                    string
 	applicationDialSnapshotFn func() nodeDialSnapshot // Nil observes this engine's node dials.
 
 	// dialsPaused records that fresh-dial sampling is suspended for a bad
@@ -189,6 +191,7 @@ type SupervisorOpts struct {
 	// VerifyLegEgress requires real external TLS/body delivery as well as the
 	// node's keeper response. Older configs without forwarders leave this off.
 	VerifyLegEgress bool
+	WebTag          string
 	// RealityAddr is the REALITY leg's ip:port, for the out-of-tunnel TCP probe
 	// that tells a node refusing the port from a path dropping it. Empty when
 	// there is no such leg.
@@ -285,6 +288,7 @@ func NewSupervisor(configPath, serverName string, opts SupervisorOpts) *Supervis
 		realityRateAuto:   opts.RealityRateAuto,
 		hasReality:        opts.HasRealityLeg,
 		verifyLegEgress:   opts.VerifyLegEgress,
+		webTag:            opts.WebTag,
 		realityAddr:       opts.RealityAddr,
 		destroyOnLidClose: opts.DestroyOnLidClose,
 		onIdleDestroy:     opts.OnIdleDestroy,
@@ -1007,8 +1011,9 @@ func (s *Supervisor) activeOnHy2() bool {
 // applies on its own tick; this is the resting point the failover pre-warms and
 // the comparative test dials.
 func (s *Supervisor) ladderTarget() string {
-	if pin := s.tunedDown(utils.ReadCeilingSetting()); pin > 0 && s.schedule.HasRung(pin) {
-		return BandwidthRungTag(pin)
+	setting := utils.ReadCeilingSetting()
+	if pin := s.tunedDown(setting); pin > 0 && s.schedule.HasRung(pin) {
+		return s.rateTag(setting, pin)
 	}
 	return s.schedule.Member(time.Now())
 }
@@ -1650,6 +1655,7 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 		// progress — otherwise the pin would select a leg here every tick while
 		// the failover still believed it owned the decision.
 		member, name = s.schedulerPickLeg(member, name)
+		member = s.webTarget(ctx, now, setting, backoff, member)
 		if generation != s.probeGeneration.Load() {
 			return
 		}
@@ -1697,8 +1703,8 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 		if ctx.Err() != nil || generation != s.probeGeneration.Load() || utils.ReadCeilingSetting() != setting || utils.ReadLeg() != leg || s.adaptiveEnabled() != enabled {
 			return
 		}
-		if member != live {
-			if err := s.clash.confirmAutomaticProxy(ctx, member); err != nil {
+		if member != live || s.webTag != "" {
+			if err := s.setMain(ctx, member, member != live); err != nil {
 				log.Printf("bandwidth scheduler: select %s failed: %v", member, err)
 				return
 			}
@@ -1706,7 +1712,9 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 				s.reconcileLegSelector(ctx, member)
 				return
 			}
-			log.Printf("bandwidth profile → %s (↓%d Mbps) via %s", name, down, member)
+			if member != live {
+				log.Printf("bandwidth profile → %s (↓%d Mbps) via %s", name, down, member)
+			}
 		}
 		applied = member
 

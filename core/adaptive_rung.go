@@ -61,7 +61,7 @@ func (s *Supervisor) adaptiveTick(ctx context.Context, b *backgroundBudget, live
 	down := s.tunedDown(setting)
 	rungs := s.schedule.Rungs()
 	i, ok := slices.BinarySearch(rungs, down)
-	if !ok || live != BandwidthRungTag(down) || i == 0 && down == setting.Down {
+	if !ok || live != s.rateTag(setting, down) || i == 0 && down == setting.Down {
 		return false, false
 	}
 	// Alternate neighbours within the ceiling. After a descent try recovery first.
@@ -85,10 +85,11 @@ func (s *Supervisor) compareRungs(parent context.Context, setting utils.CeilingS
 	ctx, cancel := context.WithTimeout(parent, 36*time.Second)
 	defer cancel()
 	gen := s.probeGeneration.Load()
-	from, to := BandwidthRungTag(down), BandwidthRungTag(candidate)
+	from, to := s.rateTag(setting, down), s.rateTag(setting, candidate)
 	currentLocked := func() bool {
 		return ctx.Err() == nil && link == s.linkGeneration.Load() && s.legDecisionCurrentLocked(gen, true) &&
-			s.electedHy2() && s.adaptiveEnabled() && s.bulkReadyLocked() && utils.ReadCeilingSetting() == setting && s.tunedDown(setting) == down
+			s.electedHy2() && s.adaptiveEnabled() && s.bulkReadyLocked() && utils.ReadCeilingSetting() == setting && s.tunedDown(setting) == down &&
+			s.rateTag(setting, down) == from && s.rateTag(setting, candidate) == to
 	}
 	current := func() bool {
 		s.stateMu.Lock()
@@ -102,7 +103,7 @@ func (s *Supervisor) compareRungs(parent context.Context, setting utils.CeilingS
 		return err == nil && got == want
 	}
 	won := pairedWins(down, candidate, func(rung int) (governorSample, error) {
-		tag := BandwidthRungTag(rung)
+		tag := s.rateTag(setting, rung)
 		if !current() || !selected(ProxySelectorTag, from) || s.clash.selectProxy(ctx, StartupTuneSelector, tag) != nil ||
 			!selected(StartupTuneSelector, tag) || !current() {
 			return governorSample{}, errObsoleteLegDecision
@@ -127,7 +128,7 @@ func (s *Supervisor) compareRungs(parent context.Context, setting utils.CeilingS
 	if !selected(ProxySelectorTag, from) || !current() {
 		return false
 	}
-	if err := s.clash.confirmAutomaticProxy(ctx, to); err != nil {
+	if err := s.setMain(ctx, to, true); err != nil {
 		log.Printf("adaptive: keep %s after rung selector error: %v", from, err)
 		return false
 	}

@@ -95,6 +95,26 @@ func TestRealSingboxSelectorSwitchPreservesEstablishedConnections(t *testing.T) 
 		Route:        RouteConfig{Final: core.ProxySelectorTag, AutoDetectInterface: true},
 		Experimental: &ExperimentalConfig{ClashAPI: &ClashAPIConfig{ExternalController: fmt.Sprintf("127.0.0.1:%d", controller)}},
 	}
+	// Run the actual route compiler, then substitute local CONNECT
+	// backends so the engine cannot contact any of these destinations.
+	web := backend("web")
+	cfg.Route.Rules = []RouteRule{
+		{DomainSuffix: []string{"private.openai.com"}, Outbound: core.RealityLegTag},
+		{DomainSuffix: []string{"openai.com"}, Outbound: core.ProxySelectorTag},
+	}
+	cfg.Outbounds[0].Outbounds = append(cfg.Outbounds[0].Outbounds, "proxy-bw-200")
+	cfg.Outbounds = append(cfg.Outbounds, OutboundConfig{Type: "hysteria2", Tag: "proxy-bw-200", DownMbps: 200, UpMbps: 26})
+	cfg.EnableInteractive("web-test")
+	for i, o := range cfg.Outbounds {
+		if o.Type != "hysteria2" {
+			continue
+		}
+		dest := hy2
+		if o.Tag == "web-test" {
+			dest = web
+		}
+		cfg.Outbounds[i] = OutboundConfig{Type: "http", Tag: o.Tag, Server: "127.0.0.1", ServerPort: portOf(dest)}
+	}
 	path := filepath.Join(t.TempDir(), "config.json")
 	if err := Save(cfg, path); err != nil {
 		t.Fatal(err)
@@ -121,15 +141,26 @@ func TestRealSingboxSelectorSwitchPreservesEstablishedConnections(t *testing.T) 
 			c.CloseIdleConnections()
 		}
 	}()
-	request := func(path string) *http.Response {
+	get := func(host, path string) *http.Response {
 		client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL), DisableKeepAlives: true}}
 		clients = append(clients, client)
-		resp, err := client.Get("http://example.invalid" + path)
+		resp, err := client.Get("http://" + host + path)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return resp
 	}
+	request := func(path string) *http.Response { return get("example.invalid", path) }
+	check := func(host, want string) {
+		t.Helper()
+		r := get(host, "/fresh")
+		defer r.Body.Close()
+		body, err := io.ReadAll(r.Body)
+		if err != nil || strings.TrimSpace(string(body)) != want {
+			t.Fatalf("%s delivered by %q want %s, %v", host, body, want, err)
+		}
+	}
+	check("chatgpt.com", "tcp")
 	tcp := request("/hold")
 	defer tcp.Body.Close()
 	tcpReader := bufio.NewReader(tcp.Body)
@@ -145,10 +176,22 @@ func TestRealSingboxSelectorSwitchPreservesEstablishedConnections(t *testing.T) 
 	if line, _ := udpReader.ReadString('\n'); line != "udp-start\n" {
 		t.Fatalf("fallback stream: %q", line)
 	}
+	if err := clash.SelectProxy(core.ProxySelectorTag, "proxy-bw-200-u26"); err != nil {
+		t.Fatal(err)
+	}
+	if err := clash.SelectProxy(core.WebSelector, "web-test"); err != nil {
+		t.Fatal(err)
+	}
+	check("chatgpt.com", "web")
+	check("api.openai.com", "web")
+	check("private.openai.com", "tcp")
+	check("other.invalid", "udp")
+	check("notopenai.com", "udp")
 	// Both responses remain open while new connections return to the primary.
 	if err := clash.SelectProxy(core.ProxySelectorTag, core.RealityLegTag); err != nil {
 		t.Fatal(err)
 	}
+	check("api.openai.com", "tcp")
 	fresh := request("/fresh")
 	body, err := io.ReadAll(fresh.Body)
 	fresh.Body.Close()

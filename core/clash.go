@@ -70,6 +70,14 @@ func (c *ClashClient) TestDelay(proxy, testURL string, timeoutMs int) (int, erro
 // restarting sing-box: the TUN and existing connections are untouched, and new
 // connections route through the newly selected member.
 func (c *ClashClient) SelectProxy(selector, member string) error {
+	if selector == ProxySelectorTag && InteractiveUp(member) == 0 {
+		// Manual pins also work against older engines without the web selector.
+		if now, err := c.Selection(WebSelector); err == nil && now != ProxySelectorTag {
+			if err := c.setWeb(context.Background(), ProxySelectorTag); err != nil {
+				return err
+			}
+		}
+	}
 	return c.selectProxy(context.Background(), selector, member)
 }
 
