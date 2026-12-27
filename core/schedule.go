@@ -31,15 +31,59 @@ func BandwidthRungTag(down int) string { return fmt.Sprintf("proxy-bw-%d", down)
 // ladder did not mint, and guessing a ceiling for it would be worse than saying
 // nothing.
 func BandwidthRungMbps(tag string) int {
+	down, _ := parseMember(tag)
+	return down
+}
+
+func parseMember(tag string) (int, int) {
 	rest, ok := strings.CutPrefix(tag, "proxy-bw-")
 	if !ok {
-		return 0
+		return 0, 0
 	}
-	down, err := strconv.Atoi(rest)
+	d, u, split := strings.Cut(rest, "-u")
+	down, err := strconv.Atoi(d)
 	if err != nil || down <= 0 {
-		return 0
+		return 0, 0
 	}
-	return down
+	if !split {
+		return down, 0
+	}
+	up, err := strconv.Atoi(u)
+	if err != nil || up <= WebUp || down <= WebDown || tag != fmt.Sprintf("proxy-bw-%d-u%d", down, up) {
+		return 0, 0
+	}
+	return down, up
+}
+
+// InteractiveUp returns the aggregate declared upload for a split pair.
+// A legacy tag carries no upload information.
+func InteractiveUp(tag string) int {
+	_, up := parseMember(tag)
+	return up
+}
+
+const (
+	WebSelector = "interactive"
+	WebDown     = 20
+	WebUp       = 3
+)
+
+// BulkRate is the remainder after reserving the small, fixed web session.
+// Keep the aggregate in the tag so an old running engine is never mistaken
+// for a new one by a freshly installed CLI.
+type BulkRate struct {
+	Tag      string
+	Down, Up int
+}
+
+func InteractiveRate(down, up int, limited bool) BulkRate {
+	if down < 4*WebDown || up < 10 {
+		return BulkRate{}
+	}
+	if limited {
+		up /= 2
+	}
+	return BulkRate{fmt.Sprintf("proxy-bw-%d-u%d", down, up), down - WebDown, up - WebUp}
 }
 
 // standardRungs are the ceilings the ladder always offers when they fit under

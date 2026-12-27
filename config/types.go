@@ -210,11 +210,16 @@ type DefaultDomainResolver struct {
 }
 
 type RouteRule struct {
-	SourcePortRange []string `json:"source_port_range,omitempty"`
-	Action          string   `json:"action,omitempty"`
-	Protocol        string   `json:"protocol,omitempty"`
-	IPCIDR          []string `json:"ip_cidr,omitempty"`
-	DomainSuffix    []string `json:"domain_suffix,omitempty"`
+	Type            string      `json:"type,omitempty"`
+	Mode            string      `json:"mode,omitempty"`
+	Rules           []RouteRule `json:"rules,omitempty"`
+	Network         string      `json:"network,omitempty"`
+	Port            []int       `json:"port,omitempty"`
+	SourcePortRange []string    `json:"source_port_range,omitempty"`
+	Action          string      `json:"action,omitempty"`
+	Protocol        string      `json:"protocol,omitempty"`
+	IPCIDR          []string    `json:"ip_cidr,omitempty"`
+	DomainSuffix    []string    `json:"domain_suffix,omitempty"`
 	// DomainKeyword matches a substring anywhere in the domain, with no regard
 	// for label boundaries — the escape hatch for hosts a suffix cannot reach.
 	// sing-box's domain_suffix aligns on dots, so `buy.itunes.apple.com` does

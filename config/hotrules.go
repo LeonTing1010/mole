@@ -52,7 +52,7 @@ type ruleSetSource struct {
 
 // isHotEligible 判断一条规则能否搬进 rule-set：纯域名匹配 + 有 outbound。
 func isHotEligible(r RouteRule) bool {
-	if len(r.SourcePortRange) != 0 {
+	if r.Type != "" || len(r.Rules) != 0 || r.Network != "" || len(r.Port) != 0 || len(r.Inbound) != 0 || len(r.SourcePortRange) != 0 {
 		return false
 	}
 	if r.Outbound == "" || r.Action != "" || r.Protocol != "" || r.Invert {
