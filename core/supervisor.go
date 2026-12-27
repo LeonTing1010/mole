@@ -42,6 +42,7 @@ type Supervisor struct {
 	// at each window boundary — no sing-box restart, so the TUN and existing
 	// connections are never torn down.
 	schedule BandwidthSchedule
+	rung     atomic.Pointer[adaptiveRung]
 	// realityRateMbps overrides the shared ladder rate for node-side TCP Brutal.
 	// Zero preserves the shared rate used by older server entries.
 	realityRateMbps  int
@@ -1006,7 +1007,7 @@ func (s *Supervisor) activeOnHy2() bool {
 // applies on its own tick; this is the resting point the failover pre-warms and
 // the comparative test dials.
 func (s *Supervisor) ladderTarget() string {
-	if pin := utils.ReadCeiling(); pin > 0 && s.schedule.HasRung(pin) {
+	if pin := s.tunedDown(utils.ReadCeilingSetting()); pin > 0 && s.schedule.HasRung(pin) {
 		return BandwidthRungTag(pin)
 	}
 	return s.schedule.Member(time.Now())
@@ -1587,13 +1588,19 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 		// fail every tick. An out-of-range pin degrades to clock control.
 		setting := utils.ReadCeilingSetting()
 		leg := utils.ReadLeg()
-		pin := setting.Down
+		if r := s.rung.Load(); r != nil && (!setting.Tune || !enabled || r.seed != setting.Down || r.link != s.linkGeneration.Load()) {
+			s.rung.Store(nil)
+		}
+		pin := s.tunedDown(setting)
 		if startupRung > 0 && setting == startupSetting && s.startupTuneActive(leg) {
 			member, name, down = BandwidthRungTag(startupRung), "startup-tune", startupRung
 			pin = startupRung
 		} else if pin > 0 {
 			if s.schedule.HasRung(pin) {
 				member, name, down = BandwidthRungTag(pin), "pinned", pin
+				if enabled && setting.Tune && startupSetting.Tune {
+					name = "tuned"
+				}
 				warnedPin = 0
 			} else if warnedPin != pin {
 				warnedPin = pin
@@ -1653,7 +1660,7 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 		// in case the keeper or the node restarted — a GET through a named
 		// outbound is what the delay probe already is, one fresh connection.
 		tcpRate := down
-		if setting.Tune && s.startupTuneActive(leg) && s.hasReality {
+		if setting.Tune && (s.startupTuneActive(leg) || enabled) && s.hasReality {
 			tcpRate = s.schedule.StartupTuneBaseline(setting.Down, 0, now)
 		}
 		if gov != nil {
@@ -1687,7 +1694,7 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 		}
 		s.legDecisionMu.Lock()
 		defer s.legDecisionMu.Unlock()
-		if ctx.Err() != nil || generation != s.probeGeneration.Load() || utils.ReadCeilingSetting() != setting || utils.ReadLeg() != leg {
+		if ctx.Err() != nil || generation != s.probeGeneration.Load() || utils.ReadCeilingSetting() != setting || utils.ReadLeg() != leg || s.adaptiveEnabled() != enabled {
 			return
 		}
 		if member != live {
@@ -1695,7 +1702,7 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 				log.Printf("bandwidth scheduler: select %s failed: %v", member, err)
 				return
 			}
-			if generation != s.probeGeneration.Load() || utils.ReadCeilingSetting() != setting || utils.ReadLeg() != leg {
+			if generation != s.probeGeneration.Load() || utils.ReadCeilingSetting() != setting || utils.ReadLeg() != leg || s.adaptiveEnabled() != enabled {
 				s.reconcileLegSelector(ctx, member)
 				return
 			}
@@ -1767,8 +1774,7 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 	// Poll for a radio change only in opt-in mode. Stable links do not
 	// generate background bulk traffic.
 	var trigger realityTuneTrigger
-	var comparison adaptiveClock
-	var budget backgroundBudget
+	budget := backgroundBudget{noRungProbe: !startupSetting.Tune}
 	var lastPoll time.Time
 	var polledLink uint64
 	for {
@@ -1786,7 +1792,11 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 		case <-startupTick:
 			startupTick = nil
 			if !s.startupTuneActive(utils.ReadLeg()) {
-				log.Printf("startup ceiling: Hysteria2 does not own the active transport; skipping")
+				if s.adaptiveEnabled() {
+					log.Printf("adaptive: HY2 tuning waits for a healthy, idle elected route")
+				} else {
+					log.Printf("startup ceiling: Hysteria2 does not own the active transport; skipping")
+				}
 				continue
 			}
 			generation := s.probeGeneration.Load()
@@ -1813,9 +1823,14 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 			if healLinkGeneration != s.linkGeneration.Load() {
 				heal = previousHeal
 			}
-			if backoff == 0 && s.compareTransports(ctx, &comparison, applied, sampleTransport) {
-				apply(s.probeGeneration.Load())
-				continue
+			if backoff == 0 {
+				reserved, changed := s.adaptiveTick(ctx, &budget, applied, sampleTransport)
+				if changed {
+					apply(s.probeGeneration.Load())
+				}
+				if reserved {
+					continue
+				}
 			}
 			if gov == nil {
 				continue

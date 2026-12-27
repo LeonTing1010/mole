@@ -13,7 +13,10 @@ import (
 // Owned by the bandwidth scheduler. Keep the standby budget across link
 // recoveries, which otherwise each request an immediate TCP capacity test.
 type backgroundBudget struct {
-	tcpAt time.Time
+	transport     adaptiveClock
+	tcpAt, rungAt time.Time
+	tryUp         bool
+	noRungProbe   bool // engine started without the private HY2 selector
 }
 
 func (b backgroundBudget) tcpDue(now time.Time, standby bool) bool {
@@ -23,6 +26,10 @@ func (b backgroundBudget) tcpDue(now time.Time, standby bool) bool {
 func (s *Supervisor) bulkReady() bool {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
+	return s.bulkReadyLocked()
+}
+
+func (s *Supervisor) bulkReadyLocked() bool {
 	st := s.state
 	return adaptiveHealthy(st) && !time.Now().Before(s.bulkAfter) &&
 		(st.LinkGateway == "" || len(st.LinkSamples) == utils.LinkWindow &&

@@ -27,6 +27,10 @@ func (a adaptiveClock) due(now time.Time, link uint64, rung string) bool {
 // pair if the challenger cannot qualify. Never infer low latency from a
 // missing probe or higher throughput from a failed baseline.
 func fasterLeg(active, candidate int, sample func(int) (governorSample, error)) bool {
+	return pairedWins(active, candidate, sample, beatsLeg)
+}
+
+func pairedWins(active, candidate int, sample func(int) (governorSample, error), beats func(governorSample, governorSample) bool) bool {
 	var results [4]governorSample
 	for i, port := range []int{active, candidate, candidate, active} {
 		r, err := sample(port)
@@ -34,11 +38,11 @@ func fasterLeg(active, candidate int, sample func(int) (governorSample, error)) 
 			return false
 		}
 		results[i] = r
-		if i == 1 && !beatsLeg(results[1], results[0]) {
+		if i == 1 && !beats(results[1], results[0]) {
 			return false
 		}
 	}
-	return beatsLeg(results[2], results[3])
+	return beats(results[2], results[3])
 }
 
 const transportSampleBytes = 512 << 10
@@ -46,11 +50,12 @@ const transportSampleBytes = 512 << 10
 // Compare equal payloads. Count one loaded request as a latency penalty,
 // so a large download gain can justify a small delay, but a faster path
 // with an unresponsive queue never qualifies.
+func sampleCost(s governorSample) float64 {
+	return float64(4*transportSampleBytes*8)/1e6/s.mbps + s.loaded.Seconds()
+}
+
 func beatsLeg(trial, base governorSample) bool {
-	cost := func(s governorSample) float64 {
-		return float64(4*transportSampleBytes*8)/1e6/s.mbps + s.loaded.Seconds()
-	}
-	return trial.mbps > base.mbps*startupTuneGain && trial.loaded <= time.Duration(utils.DialSlowMs)*time.Millisecond && cost(trial) < cost(base)
+	return trial.mbps > base.mbps*startupTuneGain && trial.loaded <= time.Duration(utils.DialSlowMs)*time.Millisecond && sampleCost(trial) < sampleCost(base)
 }
 
 // Distinguish an elected HY2 path from an emergency failover. The latter
