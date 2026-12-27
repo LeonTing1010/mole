@@ -105,6 +105,7 @@ type Supervisor struct {
 	// verdict, kept so flips get one durable log line — state.json is
 	// overwritten in place, so the log is the only history of transitions.
 	lastHealth utils.Health
+	bulkAfter  time.Time // guarded by stateMu
 
 	// The keepalive's HTTP client, built lazily and kept so its connections
 	// survive between beats; see tunnelClient.
@@ -716,6 +717,9 @@ func (s *Supervisor) noteHealthLocked() {
 		s.state.LastProbeVerdict, s.state.ConsecutiveFails, s.state.LastProbeError,
 		s.state.KeepaliveFails, s.state.LastKeepaliveError,
 		s.state.DialBad(), len(s.state.DialSamples))
+	if s.lastHealth == utils.HealthLocalLink || s.lastHealth == utils.HealthNoLink {
+		s.bulkAfter = time.Now().Add(3 * time.Minute)
+	}
 	s.lastHealth = h
 }
 
@@ -1764,6 +1768,7 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 	// generate background bulk traffic.
 	var trigger realityTuneTrigger
 	var comparison adaptiveClock
+	var budget backgroundBudget
 	var lastPoll time.Time
 	var polledLink uint64
 	for {
@@ -1821,6 +1826,9 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 				trigger.ready = false
 				continue
 			}
+			if !budget.tcpDue(time.Now(), elected) {
+				continue
+			}
 			link := s.linkGeneration.Load()
 			if polledLink == link && !trigger.pollDue(lastPoll, time.Now()) {
 				continue
@@ -1837,8 +1845,13 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 					trigger.resume(network, radio)
 				}
 			}
-			polledLink, lastPoll = link, time.Now()
-			if !trigger.shouldSample(network, true, phyRate, lastPoll) {
+			next := trigger
+			now := time.Now()
+			if !next.shouldSample(network, true, phyRate, now) {
+				trigger, polledLink, lastPoll = next, link, now
+				continue
+			}
+			if !s.backgroundIdle(ctx) || generation != s.probeGeneration.Load() {
 				continue
 			}
 			bytesPerStream := governorStreamBytes(gov.Rate())
@@ -1872,9 +1885,10 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 			// for a drop in link capacity. Recheck on the next tick.
 			lock, err := TryRealityTune()
 			if err != nil {
-				trigger.ready = false
 				continue
 			}
+			trigger, polledLink, lastPoll = next, link, now
+			budget.tcpAt = time.Now()
 			before := gov.Rate()
 			complete := gov.sampleCycle(phyRate, measure, declare)
 			trigger.recordComparison(complete)

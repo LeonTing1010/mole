@@ -1,0 +1,64 @@
+package core
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"time"
+
+	"github.com/LeonTing1010/mole/utils"
+)
+
+// Owned by the bandwidth scheduler. Keep the standby budget across link
+// recoveries, which otherwise each request an immediate TCP capacity test.
+type backgroundBudget struct {
+	tcpAt time.Time
+}
+
+func (b backgroundBudget) tcpDue(now time.Time, standby bool) bool {
+	return !standby || now.Sub(b.tcpAt) >= time.Hour
+}
+
+func (s *Supervisor) bulkReady() bool {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	st := s.state
+	return adaptiveHealthy(st) && !time.Now().Before(s.bulkAfter) &&
+		(st.LinkGateway == "" || len(st.LinkSamples) == utils.LinkWindow &&
+			st.LinkLoss() <= utils.LinkOKLoss && st.LinkMedianMs() < utils.LinkOKMedianMs &&
+			time.Since(st.LinkLastAt) < 3*linkProbeEvery)
+}
+
+// Two consecutive quiet seconds in sing-box's aggregate traffic stream.
+// Do not inspect destination names. Missing telemetry postpones only bulk
+// work; health probes, failsafe handoffs and rate refreshes run independently.
+func (s *Supervisor) backgroundIdle(parent context.Context) bool {
+	if !s.bulkReady() {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(parent, 3500*time.Millisecond)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.clash.base+"/traffic", nil)
+	if err != nil {
+		return false
+	}
+	resp, err := s.clash.http.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+	dec := json.NewDecoder(io.LimitReader(resp.Body, 1024))
+	const limit = 64 << 10
+	for range 2 {
+		var rate struct{ Up, Down *uint64 }
+		if dec.Decode(&rate) != nil || rate.Up == nil || rate.Down == nil ||
+			*rate.Up >= limit || *rate.Down >= limit-*rate.Up {
+			return false
+		}
+	}
+	return ctx.Err() == nil && s.bulkReady()
+}
