@@ -16,7 +16,9 @@ var ceilingCmd = &cobra.Command{
 	Short: "Set the Hysteria2 bandwidth mode",
 	Long: `Pin the hysteria2 Brutal ceiling to one of the ladder's rungs, or hand control
 back to the clock with "auto". "tune" uses the current ceiling as the starting
-point for a one-time download comparison on each startup in Hysteria2 mode.
+point for a download comparison on each startup in Hysteria2 mode. With
+"mole leg adaptive" it sets the upper limit for idle comparisons between
+nearby HY2 rates. A numeric pin disables both forms of tuning.
 
 The switch is a single Clash-API call against a pre-built outbound, so the TUN,
 DNS and in-flight connections are untouched — no reconnect, no dropped packets.
@@ -46,7 +48,7 @@ func runCeiling(_ *cobra.Command, args []string) error {
 	if len(args) == 0 {
 		printCeiling(srv, sched, rungs)
 		if srv.RealityDownMbps > 0 {
-			fmt.Printf("REALITY TCP Brutal: %d Mbps (independent of the hy2 ladder)\n", srv.RealityDownMbps)
+			fmt.Printf("REALITY TCP Brutal setting: %d Mbps (see mole status for active TCP pacing)\n", srv.RealityDownMbps)
 		}
 		return nil
 	}
@@ -58,6 +60,10 @@ func runCeiling(_ *cobra.Command, args []string) error {
 		seed := currentRung(srv)
 		if err := utils.WriteCeilingSetting(utils.CeilingSetting{Down: seed, Tune: true}); err != nil {
 			return fmt.Errorf("enable startup ceiling tuning: %w", err)
+		}
+		if utils.ReadLegMode() == utils.LegAdaptive {
+			fmt.Printf("Adaptive HY2 tuning requested (limit %d Mbps). The probe route loads on mole up.\n", seed)
+			return nil
 		}
 		fmt.Printf("Startup Hysteria2 tuning enabled (seed: %d Mbps). Applies on the next mole up.\n", seed)
 		if srv.StandbyURI() != "" && utils.ReadLeg() != utils.LegHy2 {
@@ -130,7 +136,18 @@ func runCeiling(_ *cobra.Command, args []string) error {
 func printCeiling(srv *Server, sched core.BandwidthSchedule, rungs []int) {
 	name, up, down := sched.Profile(time.Now())
 	setting := utils.ReadCeilingSetting()
-	if setting.Tune {
+	if setting.Tune && utils.ReadLegMode() == utils.LegAdaptive {
+		fmt.Printf("Ceiling: adaptive HY2 tuning, limit %d Mbps", setting.Down)
+		st, err := utils.ReadState()
+		switch {
+		case err != nil || st.Server != srv.Name || !st.AdaptiveLeg || !strings.Contains(st.BandwidthProfile, "/tuned") || !utils.IsRunning(st.PID):
+			fmt.Println(" (pending a compatible supervisor on the next mole up)")
+		case strings.HasPrefix(st.BandwidthProfile, "adaptive-hy2/"):
+			fmt.Printf(" (selected %d Mbps)\n", st.BandwidthDownMbps)
+		default:
+			fmt.Println(" (waiting for adaptive HY2 selection)")
+		}
+	} else if setting.Tune {
 		baseline := sched.StartupTuneBaseline(setting.Down, utils.ReadTunedCeiling(srv.Name, setting.Down), time.Now())
 		fmt.Printf("Ceiling: startup tuning, seed %d Mbps; starting rung %d Mbps\n", setting.Down, baseline)
 	} else if pin := setting.Down; pin > 0 {
@@ -144,7 +161,7 @@ func printCeiling(srv *Server, sched core.BandwidthSchedule, rungs []int) {
 	}
 	fmt.Printf("Rungs:   %s\n", formatRungs(rungs))
 	fmt.Println("         mole ceiling <mbps>   pin one")
-	fmt.Println("         mole ceiling tune     benchmark at each startup")
+	fmt.Println("         mole ceiling tune     tune at startup or while adaptive HY2 is idle")
 	fmt.Println("         mole ceiling auto     back to the clock")
 }
 

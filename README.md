@@ -138,7 +138,7 @@ mole leg hy2         # pin to hy2 only
 
 Adaptive mode requires both transports and a Hysteria2 bandwidth ladder.
 When enabled from a pinned UDP leg, Mole verifies its keeper and Internet
-egress before retaining it as the starting path. On the next healthy
+egress before retaining it as the starting path. On the next healthy, idle
 scheduler tick, Mole compares REALITY with the selected
 HY2 rung on isolated keeper routes. It keeps failure recovery enabled.
 Healthy links are rechecked hourly. A physical link or rung change can
@@ -156,8 +156,42 @@ governor can still remeasure capacity on a healthy speed-selected HY2 path.
 Use `mole leg auto` to stop comparisons. A manual pin also cancels adaptive
 mode. Older running daemons keep their existing pin until the next `mole up`.
 
-For download-priority Hysteria2, run `mole ceiling tune` once. On a
-dual-transport node, tuning runs when `mole leg hy2` is selected. At each
+### HY2 rate selection
+
+Combine `mole leg adaptive` with `mole ceiling tune` to tune the HY2 rate
+while keeping automatic failover. The private probe route loads at
+`mole up`. The saved seed is the upper limit. While HY2 is the healthy
+speed-selected path, Mole compares one adjacent rung at most every 30
+minutes, starting with the lower neighbour. It can climb back to the seed.
+A physical link change or restart discards the in-memory result. Numeric
+pins and clock control disable these comparisons.
+
+Each comparison downloads 4 MiB, or 8 MiB if the first pair qualifies.
+Both orders must shorten download time plus one loaded keeper request.
+A candidate must meet one of these conditions in each pair.
+
+- At least 10% more throughput with latency growth limited to the larger
+  of 25 ms and 25% of baseline latency.
+- At least 90% of baseline throughput with a latency reduction of at least
+  25% and at least 50 ms.
+
+The candidate also needs a loaded response within one second and a fresh
+Internet check within one second. Missing samples or a change of route,
+link or user setting stop the decision. Emergency fallback and health
+backoff take priority. `mole ceiling` reports the requested limit and whether
+the running supervisor has applied the mode.
+
+Adaptive comparisons and automatic TCP tests start only after two consecutive
+seconds below 64 KiB/s of combined sing-box traffic. Missing traffic readings
+defer the test. After a local link outage, Mole waits three minutes before
+testing again. One scheduler tick can start only one comparison. While HY2
+is selected for speed, the standby TCP governor can run at most one cycle
+per hour. Health checks, automatic failover and pacing refreshes continue
+independently. Traffic that begins after a test starts can still overlap it.
+
+For download-priority Hysteria2 without protocol comparisons, run
+`mole ceiling tune` once. On a dual-transport node, use `mole leg hy2` for
+this startup-only comparison. At each
 `mole up`, Mole starts from the saved rung or the last confirmed result for
 that node. It then compares up to two nearby rungs using the node's keeper,
 without switching foreground traffic during the test. A candidate needs two
@@ -238,8 +272,8 @@ justify a larger trial up to half that reading or four times the original
 rate, whichever is lower. All trials respect the configured ceiling. The trial needs at least 10% more throughput and acceptable
 loaded latency. Mole restores the baseline on rejection and limits an
 accepted rate to 125% of measured payload throughput. A severe reduction or
-incomplete comparison allows one retry after eight minutes with a fresh
-link reading. Until measured, the reduced rate can seed the next startup
+incomplete comparison allows one retry after at least eight minutes with a fresh
+link reading, subject to the idle and standby limits above. Until measured, the reduced rate can seed the next startup
 but cannot suppress the next comparison.
 
 For a known connection, set `reality_down_mbps` to the measured rate and leave
@@ -295,8 +329,8 @@ drops on engine restart.
 mole up          [--no-killswitch] [--no-destroy-on-lid-close]   # bring tunnel up (background)
 mole down        [--destroy]                                      # tear down; optionally destroy VPS
 mole status                                                       # server, leg, rung, health, exit IP
-mole ceiling     [mbps|auto]                                      # show or pin bandwidth rung
-mole leg         [auto|reality|hy2]                               # show or pin leg mode
+mole ceiling     [mbps|auto|tune]                                      # show or pin bandwidth rung
+mole leg         [auto|adaptive|reality|hy2]                               # show or pin leg mode
 mole reload                                                       # reload custom-rules.json + hotrule-sets
 
 mole server deploy    [--name X --region Y --plan Z --no-reality --no-hy2]

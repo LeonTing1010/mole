@@ -19,6 +19,8 @@ var legCmd = &cobra.Command{
   hy2       Hold the hysteria2 bandwidth ladder over UDP/443.
   adaptive  Compare downloads on both healthy legs and keep automatic failover.
             Up to 8 MiB per comparison, hourly and on link or rung changes.
+            With ceiling tune, idle HY2 comparisons use up to 8 MiB more
+            at most every 30 minutes.
   auto      Use REALITY as primary with measured fallback and recovery.
 
 Existing connections keep their original transport when the mode changes.
@@ -82,7 +84,7 @@ func runLeg(_ *cobra.Command, args []string) error {
 	}
 
 	if want == utils.LegAdaptive {
-		fmt.Println("Adaptive selection enabled. A compatible supervisor compares both paths on its next healthy tick. Older daemons keep their current policy until the next mole up.")
+		fmt.Println("Adaptive selection enabled. A compatible supervisor compares both paths when healthy and idle. Older daemons keep their current policy until the next mole up.")
 		return nil
 	}
 	if !running {
