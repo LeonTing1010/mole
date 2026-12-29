@@ -191,3 +191,57 @@ func TestFakeIPRecoveryBoundsSnapshotRetention(t *testing.T) {
 		t.Fatalf("restart storm retained %d snapshots; want 3", len(backups))
 	}
 }
+
+// Why: a cached split member with a stale web tag can take the first flow
+// away from the startup winner. Only selectors built by Mole may be reset.
+func TestStartupOwnsSelectorsWithoutDroppingFakeIP(t *testing.T) {
+	cfg, path := recoveryFixture(t, "")
+	data, err := os.ReadFile(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := append([]byte(`{"outbounds":[{"type":"selector","tag":"proxy"},{"type":"selector","tag":"interactive"},{"type":"selector","tag":"probe-hy2"},{"type":"selector","tag":"unrelated"}],`), data[1:]...)
+	if err := os.WriteFile(cfg, doc, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		db, err := bolt.Open(path, 0600, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Update(func(tx *bolt.Tx) error {
+			b := tx.Bucket([]byte("selected"))
+			for k, v := range map[string]string{"proxy": "proxy-bw-200-u26", "interactive": "web-old", "probe-hy2": "proxy-bw-200", "unrelated": "keep"} {
+				if err := b.Put([]byte(k), []byte(v)); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		db.Close()
+		if err := recoverFakeIPCache(cfg); err != nil {
+			t.Fatal(err)
+		}
+		db, err = bolt.Open(path, 0600, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.View(func(tx *bolt.Tx) error {
+			b := tx.Bucket([]byte("selected"))
+			for _, k := range []string{ProxySelectorTag, WebSelector, Hy2ProbeSelectorTag} {
+				if b.Get([]byte(k)) != nil {
+					t.Errorf("stale selector %s will override startup configuration", k)
+				}
+			}
+			if string(b.Get([]byte("unrelated"))) != "keep" || !bytes.Equal(tx.Bucket([]byte("fakeip_domain4")).Get([]byte("first.example")), netip.MustParseAddr("198.18.0.2").AsSlice()) {
+				t.Error("unrelated state lost")
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		db.Close()
+	}
+}

@@ -25,6 +25,10 @@ import (
 // Pin the same bbolt implementation as 1.14.4; never edit its on-disk pages.
 func recoverFakeIPCache(configPath string) error {
 	var cfg struct {
+		Outbounds []struct {
+			Type string `json:"type"`
+			Tag  string `json:"tag"`
+		} `json:"outbounds"`
 		DNS struct {
 			Servers []struct {
 				Type  string `json:"type"`
@@ -35,6 +39,7 @@ func recoverFakeIPCache(configPath string) error {
 		Experimental struct {
 			Cache struct {
 				Enabled bool   `json:"enabled"`
+				ID      string `json:"cache_id"`
 				Store   bool   `json:"store_fakeip"`
 				Path    string `json:"path"`
 			} `json:"cache_file"`
@@ -93,8 +98,45 @@ func recoverFakeIPCache(configPath string) error {
 		return fmt.Errorf("lock FakeIP cache offline: %w", err)
 	}
 	defer db.Close()
+	if err := repairAllocator(db, c.Path, ranges); err != nil {
+		return err
+	}
+	// sing-box 1.14 restores a saved member ahead of selector.default. Only
+	// retire choices we own, offline, with the same lock as FakeIP recovery.
+	// Mole never uses a namespaced cache. Leave foreign namespaces alone.
+	if c.ID != "" {
+		return nil
+	}
+	var groups []string
+	for _, o := range cfg.Outbounds {
+		if o.Type != "selector" {
+			continue
+		}
+		switch o.Tag {
+		case ProxySelectorTag, WebSelector, Hy2ProbeSelectorTag, StartupTuneSelector:
+			groups = append(groups, o.Tag)
+		}
+	}
+	if len(groups) == 0 {
+		return nil
+	}
+	return db.Update(func(tx *bolt.Tx) error {
+		selected := tx.Bucket([]byte("selected"))
+		if selected == nil {
+			return nil
+		}
+		for _, group := range groups {
+			if err := selected.Delete([]byte(group)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func repairAllocator(db *bolt.DB, path string, ranges [2]netip.Prefix) error {
 	var checkpoint []byte
-	err = db.View(func(tx *bolt.Tx) error {
+	err := db.View(func(tx *bolt.Tx) error {
 		b := tx.Bucket([]byte("fakeip_address"))
 		if b == nil {
 			return nil
@@ -160,8 +202,8 @@ func recoverFakeIPCache(configPath string) error {
 	}
 	// Preserve an exclusive pre-repair snapshot before a single transactional
 	// metadata write. The existing forward/reverse mappings stay byte-for-byte.
-	prefix := "." + filepath.Base(c.Path) + ".fakeip-recovery-"
-	backup, err := os.CreateTemp(filepath.Dir(c.Path), prefix+"*.db")
+	prefix := "." + filepath.Base(path) + ".fakeip-recovery-"
+	backup, err := os.CreateTemp(filepath.Dir(path), prefix+"*.db")
 	if err != nil {
 		return err
 	}
@@ -177,7 +219,7 @@ func recoverFakeIPCache(configPath string) error {
 		return err
 	}
 	// A restart storm must not fill the disk with private recovery snapshots.
-	entries, _ := os.ReadDir(filepath.Dir(c.Path))
+	entries, _ := os.ReadDir(filepath.Dir(path))
 	var backups []os.FileInfo
 	for _, entry := range entries {
 		if strings.HasPrefix(entry.Name(), prefix) && strings.HasSuffix(entry.Name(), ".db") && entry.Type().IsRegular() {
@@ -188,7 +230,7 @@ func recoverFakeIPCache(configPath string) error {
 	}
 	sort.Slice(backups, func(i, j int) bool { return backups[i].ModTime().After(backups[j].ModTime()) })
 	for i := 3; i < len(backups); i++ {
-		if err := os.Remove(filepath.Join(filepath.Dir(c.Path), backups[i].Name())); err != nil {
+		if err := os.Remove(filepath.Join(filepath.Dir(path), backups[i].Name())); err != nil {
 			log.Printf("FakeIP backup retention: %v", err)
 		}
 	}
