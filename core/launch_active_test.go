@@ -22,11 +22,15 @@ import (
 func TestActivateLaunch(t *testing.T) {
 	for _, tc := range []struct {
 		name                              string
+		requested                         bool
 		tcp, split, failH, failR, failWeb bool
 		change                            string
 		main, web                         string
 	}{
 		{name: "shared", main: NativeMember(100, false), web: ProxySelectorTag},
+		{name: "requested", requested: true, main: NativeMember(100, false), web: ProxySelectorTag},
+		{name: "requested HY2 unhealthy", requested: true, failH: true, main: RealityLegTag, web: ProxySelectorTag},
+		{name: "changed startup rate", requested: true, change: "rate"},
 		{name: "split", split: true, main: NativeMember(100, true), web: "web-test"},
 		{name: "web unhealthy", split: true, failWeb: true, main: NativeMember(100, false), web: ProxySelectorTag},
 		{name: "hy2 unhealthy", split: true, failH: true, main: RealityLegTag, web: ProxySelectorTag},
@@ -48,7 +52,12 @@ func TestActivateLaunch(t *testing.T) {
 				}
 			}
 			plan := &Launch{Limit: 200, Down: 100, HY2: !tc.tcp, Split: tc.split, Source: "measured"}
-			if !tc.tcp {
+			if tc.requested {
+				if err := utils.WriteStartupRate(100); err != nil {
+					t.Fatal(err)
+				}
+				plan.RequestedDown, plan.Source = 100, "requested"
+			} else if !tc.tcp {
 				plan.Proof = utils.StartupProfile{Key: "origin", Down: 100, Split: tc.split}
 			}
 			chosen := NativeMember(100, tc.split)
@@ -114,6 +123,10 @@ func TestActivateLaunch(t *testing.T) {
 					s.legDecisionMu.Unlock()
 				}
 				switch tc.change {
+				case "rate":
+					if err := utils.WriteStartupRate(200); err != nil {
+						t.Fatal(err)
+					}
 				case "pin":
 					if err := utils.WriteLeg(utils.LegReality); err != nil {
 						t.Fatal(err)
@@ -159,7 +172,7 @@ func TestActivateLaunch(t *testing.T) {
 			if s.state.PathRechecking != (tc.failR && tc.failH) || s.state.BandwidthDownMbps != 100 || !s.state.AdaptiveLeg {
 				t.Fatal("incorrect readiness")
 			}
-			if (evidence.Key != "") != (!tc.tcp && !tc.failWeb && !tc.failH) {
+			if (evidence.Key != "") != (!tc.requested && !tc.tcp && !tc.failWeb && !tc.failH) {
 				t.Fatal("unexpected reuse evidence", evidence.Key)
 			}
 			if tc.failR && !tc.failH && (!s.onFallback() || s.electedHy2()) {

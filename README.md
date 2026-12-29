@@ -160,6 +160,18 @@ inspect the limit and live selection. A numeric ceiling preserves the
 original fixed upload and download settings. `mole ceiling auto` restores
 the clock schedule.
 
+To start directly at 200 Mbps on each adaptive HY2 launch, run
+`mole ceiling start 200` with tuning enabled and a limit of at least 200.
+Choose a listed rung. This sets the initial download rate for the shared
+connection, preserves native upload control, and leaves the running tunnel
+alone. It skips cached selection and calibration downloads. The production
+exit check, REALITY failover and CONNECT-IP hybrid checks still run. The
+actual throughput depends on the path. CONNECT-IP primary mode
+does not use HY2. Run `mole ceiling tune` to restore automatic selection.
+A numeric pin or `auto` also clears the requested start rate.
+
+Automatic startup selection works as follows.
+
 1. Before DNS takeover, a temporary engine checks authenticated HTTPS
    delivery over the selected node addresses. It uses fixed loopback
    forwarders and no tunnel interface. TCP pacing can proceed in parallel

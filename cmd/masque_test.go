@@ -439,6 +439,22 @@ func TestMasqueStartupAndPin(t *testing.T) {
 			if e != nil || json.Unmarshal(raw, &stable) != nil || len(stable.Endpoints) != 0 || stable.Experimental.CacheFile.Path == core.MasqueCachePath() {
 				t.Fatal("hybrid config remained after recovery")
 			}
+			// A requested rung is portable across engines. Both real parsers
+			// must accept it without a calibration cache or a tuning listener.
+			if err := utils.WriteStartupRate(200); err != nil {
+				t.Fatal(err)
+			}
+			paths.launch = paths.prepareLaunch(t.Context(), srv, "", paths.launchLimit(srv.Schedule()))
+			if err := saveStartupConfig(paths, path, check, srv.IP, srv.IPv6); err != nil {
+				t.Fatal(err)
+			}
+			requested, _, err := paths.masquePlan(srv, path, "").Recovery()
+			if err != nil || requested == nil || !requested.HY2 || requested.Down != 200 || requested.RequestedDown != 200 || requested.Proof.Key != "" {
+				t.Fatal("lost startup rate during standard recovery", err)
+			}
+			if err = utils.WriteCeilingSetting(utils.CeilingSetting{Down: 200, Tune: true}); err != nil {
+				t.Fatal(err)
+			}
 		}
 
 	}

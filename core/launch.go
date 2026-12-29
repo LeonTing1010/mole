@@ -11,14 +11,23 @@ const LaunchLifetime = time.Hour
 // Launch holds the choice for one engine start. Down is the aggregate
 // including any web lane. Limit is the separate operator ceiling.
 type Launch struct {
-	Measured    time.Time
-	Began       time.Time
-	link        uint64
-	emergency   bool // active HY2 must retain the TCP return test across restarts
-	Limit, Down int
-	HY2, Split  bool
-	Source      string
-	Proof       utils.StartupProfile
+	Measured      time.Time
+	Began         time.Time
+	link          uint64
+	emergency     bool // active HY2 must retain the TCP return test across restarts
+	Limit, Down   int
+	RequestedDown int // startup policy, retained across same-link failovers
+	HY2, Split    bool
+	Source        string
+	Proof         utils.StartupProfile
+}
+
+// A saved preference may outlive its original server or bandwidth ladder.
+func (s BandwidthSchedule) RequestedStart(limit int) int {
+	if n := utils.ReadStartupRate(); n > 0 && n <= limit && s.HasRung(n) {
+		return n
+	}
+	return 0
 }
 
 // NativeMember leaves upload congestion control to QUIC. Use separate

@@ -56,6 +56,7 @@ func (s *Supervisor) activateLaunch(ctx context.Context, plan *Launch, link uint
 		}
 		return ctx.Err() == nil && link == s.linkGeneration.Load() && generation == s.probeGeneration.Load() &&
 			s.adaptiveEnabled() && utils.ReadCeilingSetting() == (utils.CeilingSetting{Down: p.Limit, Tune: true}) &&
+			p.RequestedDown == s.schedule.RequestedStart(p.Limit) &&
 			(!p.Split || utils.InteractiveEnabled())
 	}
 	if !current() {
@@ -195,7 +196,7 @@ func (s *Supervisor) selectSharedProbe(ctx context.Context, down int, current fu
 	return nil
 }
 
-// Only the measured budget survives an in-service failover. Copy the live
+// The launch budget survives an in-service failover. Copy the live
 // route and its recovery status together without mutating the published plan.
 func (s *Supervisor) restartChoice() *Launch {
 	p := s.launch.Load()

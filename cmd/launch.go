@@ -58,16 +58,24 @@ func pickLaunch(ctx context.Context, s core.BandwidthSchedule, limit int, web bo
 	return p
 }
 
-// The temporary engine has no TUN, DNS, control socket or persisted state.
-// It can only dial fixed synthetic endpoints through authenticated transports.
-func newLaunchProbe(ctx context.Context, srv Server, paths startupPaths, limit int) (*protocolProbe, error) {
+func (paths startupPaths) launchOutbounds() (*config.OutboundConfig, *config.OutboundConfig, error) {
 	h, err := config.ParseOutbound(paths.hy2.uri)
 	if err != nil || h.Type != "hysteria2" || h.TLS == nil || h.TLS.Insecure || len(h.TLS.Certificate) == 0 {
-		return nil, fmt.Errorf("startup sampling requires pinned HY2")
+		return nil, nil, fmt.Errorf("adaptive startup requires pinned HY2")
 	}
 	r, err := config.ParseOutbound(paths.reality.uri)
 	if err != nil || r.Type != "vless" || r.TLS == nil || r.TLS.Reality == nil {
-		return nil, fmt.Errorf("startup sampling requires REALITY")
+		return nil, nil, fmt.Errorf("adaptive startup requires REALITY")
+	}
+	return h, r, nil
+}
+
+// The temporary engine has no TUN, DNS, control socket or persisted state.
+// It can only dial fixed synthetic endpoints through authenticated transports.
+func newLaunchProbe(ctx context.Context, srv Server, paths startupPaths, limit int) (*protocolProbe, error) {
+	h, r, err := paths.launchOutbounds()
+	if err != nil {
+		return nil, err
 	}
 	r.Tag, r.Multiplex = core.RealityRateLegTag, nil
 	targets := []probeTarget{{group: r.Tag, endpoint: paths.reality, out: *r, keeper: true, egress: true}}
@@ -142,6 +150,11 @@ func (p *protocolProbe) keeper(tag string) string {
 
 func (paths startupPaths) prepareLaunch(parent context.Context, srv Server, network string, limit int) *core.Launch {
 	sched := srv.Schedule()
+	// An explicit first rung needs neither an isolated engine nor a
+	// throughput estimate. activateLaunch still checks the production exit.
+	if rate := sched.RequestedStart(limit); rate > 0 {
+		return &core.Launch{Limit: limit, Down: rate, RequestedDown: rate, HY2: true, Source: "requested"}
+	}
 	plan := &core.Launch{Limit: limit, Down: sched.SafeStart(limit), Source: "standby"}
 	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
 	defer cancel()
@@ -196,6 +209,11 @@ func restartLaunch(prev *core.Launch, limit int, changed, web bool, oldNetwork, 
 	}
 	next := *prev
 	next.Proof = utils.StartupProfile{}
+	if next.RequestedDown > 0 {
+		// Keep the live transport (including a failover) on a process
+		// restart. The rate is independent of network identification.
+		return &next
+	}
 	if network == "" {
 		// Keep the live recovery state without reusing a high rate or
 		// turning a crash loop into repeated downloads.
@@ -215,7 +233,11 @@ func (p startupPaths) replanEngine(srv Server, cfgPath, network string) core.Rep
 	return func(ctx context.Context, prev *core.Launch, changed bool) (*core.Launch, error) {
 		began := time.Now()
 		next := p
-		limit := next.launchLimit(srv.Schedule())
+		sched := srv.Schedule()
+		limit := next.launchLimit(sched)
+		if prev != nil && prev.RequestedDown != sched.RequestedStart(limit) {
+			prev = nil
+		}
 		current := ""
 		if limit > 0 {
 			current = core.StartupNetworkKey(ctx)

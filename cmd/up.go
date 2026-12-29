@@ -242,6 +242,14 @@ func saveStartupConfig(paths startupPaths, path string, check func(string) error
 		if paths.launch != nil && (mode != utils.LegAdaptive || !setting.Tune || paths.launch.Limit != setting.Down || paths.launch.Split && !utils.InteractiveEnabled()) {
 			return fmt.Errorf("startup preferences changed during calibration")
 		}
+		if p := paths.launch; p != nil && p.RequestedDown > 0 {
+			if p.RequestedDown != utils.ReadStartupRate() || p.Down != p.RequestedDown || p.Split {
+				return fmt.Errorf("invalid or outdated HY2 startup rate")
+			}
+			if _, _, err := paths.launchOutbounds(); err != nil {
+				return err
+			}
+		}
 		if err := cfg.SetInitialRoute(mode, setting.Down, paths.webTag, paths.launch); err != nil {
 			return err
 		}

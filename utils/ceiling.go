@@ -32,6 +32,18 @@ func ReadCeilingSetting() CeilingSetting {
 
 func ceilingTunePath() string { return filepath.Join(MoleDir(), "ceiling-tune") }
 
+// Keep the next-start choice separate from the live supervisor's ceiling.
+func startupRatePath() string { return filepath.Join(MoleDir(), "ceiling-start") }
+
+func ReadStartupRate() int { return readPositiveCeiling(startupRatePath()) }
+
+func WriteStartupRate(down int) error {
+	if down <= 0 {
+		return fmt.Errorf("startup rate must be positive")
+	}
+	return writePreferenceFile(startupRatePath(), []byte(strconv.Itoa(down)+"\n"))
+}
+
 func readPositiveCeiling(path string) int {
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -52,6 +64,9 @@ func WriteCeiling(down int) error {
 func WriteCeilingSetting(setting CeilingSetting) error {
 	if setting.Down <= 0 {
 		return fmt.Errorf("ceiling must be positive, got %d", setting.Down)
+	}
+	if err := removePreferenceFile(startupRatePath()); err != nil {
+		return err
 	}
 	if !setting.Tune {
 		if err := removePreferenceFile(ceilingTunePath()); err != nil {
@@ -168,6 +183,9 @@ func writePreferenceFile(path string, data []byte) error {
 // ClearCeiling removes the pin, returning the scheduler to clock control.
 // A missing file is success — clearing an unpinned ceiling is a no-op.
 func ClearCeiling() error {
+	if err := removePreferenceFile(startupRatePath()); err != nil {
+		return err
+	}
 	if err := removePreferenceFile(ceilingTunePath()); err != nil {
 		return err
 	}

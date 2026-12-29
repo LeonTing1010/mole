@@ -242,11 +242,14 @@ func (p *startupPaths) loadMasque(s Server) {
 }
 
 // The alternate engine's measurement and split must never be published
-// against the stable engine. Keep only the primary leg and a safe rate.
+// against the stable engine. An operator-selected rate applies to either.
 func (p startupPaths) standardRecovery(srv Server, path string) (startupPaths, error) {
 	p.masque = nil
 	if prev := p.launch; prev != nil {
 		p.launch = &core.Launch{Source: "standard-recovery", Began: prev.Began, Limit: prev.Limit, Down: srv.Schedule().SafeStart(prev.Limit), HY2: prev.HY2}
+		if prev.RequestedDown > 0 {
+			p.launch.Down, p.launch.RequestedDown = prev.RequestedDown, prev.RequestedDown
+		}
 	}
 	return p, saveStartupConfig(p, path, core.PreflightEngine, srv.IP, srv.IPv6)
 }

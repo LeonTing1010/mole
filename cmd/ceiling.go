@@ -12,7 +12,7 @@ import (
 )
 
 var ceilingCmd = &cobra.Command{
-	Use:   "ceiling [mbps|auto|tune]",
+	Use:   "ceiling [mbps|auto|tune|start <mbps>]",
 	Short: "Set the Hysteria2 bandwidth mode",
 	Long: `Pin the hysteria2 Brutal ceiling to one of the ladder's rungs, or hand control
 back to the clock with "auto". "tune" uses the current ceiling as the starting
@@ -20,6 +20,11 @@ point for a download comparison on each startup in Hysteria2 mode. With
 "mole leg adaptive" it sets the upper limit for a pre-start calibration.
 Cold paths use up to 16 MiB of synthetic downloads. A numeric pin disables
 both forms of tuning.
+
+With adaptive tuning enabled, "start <mbps>" selects the first HY2 download
+rate on each normal start. Upload stays native. It skips the calibration
+download and keeps the production exit checks. "tune" restores calibration.
+These startup preferences leave live traffic unchanged.
 
 The switch is a single Clash-API call against a pre-built outbound, so the TUN,
 DNS and in-flight connections are untouched — no reconnect, no dropped packets.
@@ -29,7 +34,7 @@ run with no argument to list them.
 Changing the ladder itself (the servers.json up_mbps/down_mbps/peak_* values)
 still needs "mole down && mole up", because sing-box bakes an outbound's declared
 bandwidth in at config load and no API can mutate it.`,
-	Args: cobra.MaximumNArgs(1),
+	Args: cobra.MaximumNArgs(2),
 	RunE: runCeiling,
 }
 
@@ -61,6 +66,28 @@ func runCeiling(_ *cobra.Command, args []string) error {
 	// Resolve the request to a target rung before touching anything, so a typo
 	// leaves the pin and the live selector exactly as they were.
 	arg := strings.ToLower(strings.TrimSpace(args[0]))
+	if arg == "start" || len(args) > 1 {
+		if arg != "start" || len(args) != 2 {
+			return fmt.Errorf("use mole ceiling start <mbps> to set the HY2 startup rate")
+		}
+		paths := startupPaths{hy2: nodeEndpoint{uri: srv.URI()}, reality: nodeEndpoint{uri: srv.StandbyURI()}}
+		limit := paths.launchLimit(sched)
+		if limit == 0 {
+			return fmt.Errorf("HY2 startup rate requires adaptive mode and ceiling tune on a dual-transport node")
+		}
+		n, err := strconv.Atoi(args[1])
+		if err != nil || n <= 0 || n > limit || !sched.HasRung(n) {
+			return fmt.Errorf("choose a rung up to %d Mbps from %s", limit, formatRungs(rungs))
+		}
+		if _, _, err := paths.launchOutbounds(); err != nil {
+			return err
+		}
+		if err := utils.WriteStartupRate(n); err != nil {
+			return fmt.Errorf("save HY2 startup rate: %w", err)
+		}
+		fmt.Printf("Next adaptive HY2 start: %d Mbps down, native upload. Live traffic unchanged.\n", n)
+		return nil
+	}
 	if arg == "tune" {
 		seed := currentRung(srv)
 		if err := utils.WriteCeilingSetting(utils.CeilingSetting{Down: seed, Tune: true}); err != nil {
@@ -172,8 +199,14 @@ func printCeiling(srv *Server, sched core.BandwidthSchedule, rungs []int) {
 	} else {
 		fmt.Printf("Ceiling: %d Mbps ↓ / %d Mbps ↑ — auto, %s window\n", down, up, name)
 	}
+	if setting.Tune && utils.ReadLegMode() == utils.LegAdaptive {
+		if rate := sched.RequestedStart(setting.Down); rate > 0 {
+			fmt.Printf("Next adaptive HY2 start: %d Mbps down, native upload (no calibration download)\n", rate)
+		}
+	}
 	fmt.Printf("Rungs:   %s\n", formatRungs(rungs))
 	fmt.Println("         mole ceiling <mbps>   pin one")
+	fmt.Println("         mole ceiling start <mbps>   set the initial adaptive HY2 rate")
 	fmt.Println("         mole ceiling tune     select the startup rate within the current limit")
 	fmt.Println("         mole ceiling auto     back to the clock")
 }
