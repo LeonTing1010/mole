@@ -184,15 +184,18 @@ func restartLaunch(prev *core.Launch, limit int, changed, web bool, oldNetwork, 
 	if prev == nil || changed || limit != prev.Limit || oldNetwork != network {
 		return measure()
 	}
+	next := *prev
+	next.Proof = utils.StartupProfile{}
 	if network == "" {
-		// No permission to reuse a high rate, and no crash-loop downloads.
-		return &core.Launch{Limit: limit, Down: min(prev.Down, core.DefaultDownMbps), HY2: prev.HY2, Source: "unknown-link"}
+		// Keep the live recovery state without reusing a high rate or
+		// turning a crash loop into repeated downloads.
+		next.Down, next.Split = min(prev.Down, core.DefaultDownMbps), false
+		next.Source = "unknown-link"
+		return &next
 	}
 	if age := time.Since(prev.Measured); !prev.Measured.IsZero() && (age < 0 || age >= core.LaunchLifetime) {
 		return measure()
 	}
-	next := *prev
-	next.Proof = utils.StartupProfile{}
 	next.Source = "restart"
 	next.Split = prev.Split && web
 	return &next

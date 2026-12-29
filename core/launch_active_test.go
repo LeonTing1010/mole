@@ -122,6 +122,16 @@ func TestActivateLaunch(t *testing.T) {
 				return 120 * time.Millisecond, nil
 			}
 			err := s.activateLaunch(ctx, plan, 0)
+			if err == nil && tc.name == "tcp unhealthy" {
+				// An engine restart must preserve the dwell and TCP return test.
+				since := s.fallback.since
+				restart := *s.launch.Load()
+				restart.Source = "restart"
+				err = s.activateLaunch(ctx, &restart, 0)
+				if s.fallback.since != since || s.state.BandwidthProfile != "fallback-hy2/tuned" {
+					t.Fatal("restart promoted or extended an emergency leg")
+				}
+			}
 			mu.Lock()
 			defer mu.Unlock()
 			evidence := utils.ReadStartupProfile()
@@ -305,5 +315,35 @@ func TestLaunchRetiredBetweenEngines(t *testing.T) {
 	}
 	if s.ladderTarget() != BandwidthRungTag(150) {
 		t.Fatal("retirement masked a pin")
+	}
+}
+
+// Why: during service either leg may fail. A same-link engine crash must
+// respect the live recovery state before any listener can accept traffic.
+func TestRestartFollowsLiveLeg(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	for _, err := range []error{utils.WriteLeg(utils.LegAdaptive), utils.WriteCeilingSetting(utils.CeilingSetting{Down: 200, Tune: true}), utils.SetInteractive(true)} {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, on := range []bool{true, false} {
+		original := &Launch{Limit: 200, Down: 100, HY2: !on, Split: !on}
+		stop := errors.New("stop before engine start")
+		s := NewSupervisor("", "fixture", SupervisorOpts{
+			Schedule: BandwidthSchedule{OffDown: 150, OffUp: 20, PeakDown: 600}, HasRealityLeg: true, VerifyLegEgress: true, Launch: original,
+			Replan: func(_ context.Context, live *Launch, changed bool) (*Launch, error) {
+				if changed || live == nil || live.HY2 != on || live.Split {
+					t.Errorf("live HY2=%t, reused %+v", on, live)
+				}
+				return nil, stop
+			},
+		})
+		if on {
+			s.fallback.enter(time.Now())
+		}
+		if err := s.restartEngine(context.Background()); err != stop || original.HY2 == on || original.Split == on {
+			t.Fatal("rewrote original plan or missed replan", err)
+		}
 	}
 }

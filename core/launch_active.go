@@ -125,10 +125,11 @@ func (s *Supervisor) activateLaunch(ctx context.Context, plan *Launch, link uint
 		s.stateMu.Unlock()
 		return errObsoleteLegDecision
 	}
+	p.emergency = p.HY2 && (!plan.HY2 || plan.emergency)
 	s.fallbackMu.Lock()
 	if p.HY2 {
 		s.fallback.enter(time.Now())
-		s.fallback.elected = plan.HY2
+		s.fallback.elected = !p.emergency
 	} else {
 		s.fallback.leave(time.Now())
 	}
@@ -143,7 +144,7 @@ func (s *Supervisor) activateLaunch(ctx context.Context, plan *Launch, link uint
 	s.state.BandwidthProfile = "reality/tuned"
 	if p.HY2 {
 		s.state.BandwidthProfile = "adaptive-hy2/tuned"
-		if !plan.HY2 {
+		if p.emergency {
 			s.state.BandwidthProfile = "fallback-hy2/tuned"
 		}
 	}
@@ -174,12 +175,28 @@ func (s *Supervisor) verifyLaunch(ctx context.Context, plan *Launch, link uint64
 	return s.activateLaunch(ctx, plan, link)
 }
 
+// Only the measured budget survives an in-service failover. Copy the live
+// route and its recovery status together without mutating the published plan.
+func (s *Supervisor) restartChoice() *Launch {
+	p := s.launch.Load()
+	if p == nil || s.launchPlan(utils.ReadCeilingSetting()) != p {
+		return p
+	}
+	next := *p
+	s.fallbackMu.Lock()
+	next.HY2 = s.fallback.on
+	next.emergency = next.HY2 && !s.fallback.elected
+	s.fallbackMu.Unlock()
+	next.Split = next.Split && next.HY2 && !next.emergency
+	return &next
+}
+
 // The old engine no longer owns its cache. Rebuild the defaults from the
 // current operator settings, then validate the replacement before allowing
 // workers to write selectors or report successful delivery.
 func (s *Supervisor) restartEngine(ctx context.Context) error {
-	p := s.launch.Load()
 	link := s.linkGeneration.Load()
+	p := s.restartChoice()
 	if s.replan != nil {
 		var err error
 		p, err = s.replan(ctx, p, p != nil && p.link != link)

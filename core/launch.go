@@ -14,6 +14,7 @@ type Launch struct {
 	Measured    time.Time
 	Began       time.Time
 	link        uint64
+	emergency   bool // active HY2 must retain the TCP return test across restarts
 	Limit, Down int
 	HY2, Split  bool
 	Source      string
