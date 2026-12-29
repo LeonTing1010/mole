@@ -67,7 +67,7 @@ func init() {
 
 func runUp(_ *cobra.Command, _ []string) error {
 	if internalDaemon {
-		return runDaemon()
+		return runDaemon(serveTunnel)
 	}
 	return runParent()
 }
@@ -246,7 +246,7 @@ func saveStartupConfig(paths startupPaths, path string, check func(string) error
 
 // runDaemon is the detached child: it takes over DNS, starts sing-box, and
 // runs the supervisor until SIGTERM/SIGINT.
-func runDaemon() error {
+func runDaemon(serve func(context.Context, time.Time) error) error {
 	began := time.Now()
 	// Serialize the complete engine lifetime, including configuration publication.
 	lock, err := os.OpenFile(utils.PIDPath()+".lock", os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
@@ -261,12 +261,20 @@ func runDaemon() error {
 		return err
 	}
 
+	// A stop can arrive as soon as the PID becomes visible. Cancel the
+	// temporary engines immediately, keeping an active tunnel available
+	// until an interrupted gain sweep has restored its prior setting.
+	setup, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 	if err := utils.WritePID(); err != nil {
 		return fmt.Errorf("write pid: %w", err)
 	}
 	defer utils.RemovePID()
 	defer utils.RemoveState()
+	return serve(setup, began)
+}
 
+func serveTunnel(setup context.Context, began time.Time) error {
 	srv, err := ActiveServer()
 	if err != nil {
 		return err
@@ -274,7 +282,7 @@ func runDaemon() error {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	paths, err := selectStartupPaths(ctx, *srv, srv.probeEndpoint)
+	paths, err := selectStartupPaths(setup, *srv, srv.probeEndpoint)
 	if err != nil {
 		return err
 	}
@@ -291,7 +299,7 @@ func runDaemon() error {
 	limit := paths.launchLimit(srv.Schedule())
 	network := ""
 	if limit > 0 || srv.RealityRateAuto && srv.RealityDownMbps > 0 && srv.hasStandbyLeg() {
-		network = core.StartupNetworkKey(ctx)
+		network = core.StartupNetworkKey(setup)
 	}
 	realityStart := srv.RealityDownMbps
 	if srv.RealityRateAuto && realityStart > 0 && srv.hasStandbyLeg() {
@@ -307,17 +315,24 @@ func runDaemon() error {
 	var pacing chan struct{}
 	if srv.hasStandbyLeg() && limit > 0 {
 		pacing = make(chan struct{})
+		paceCtx, stopPacing := context.WithCancel(setup)
 		uri := paths.reality.uri
 		go func() {
 			defer close(pacing)
-			preflightPacing(ctx, srv, uri, realityStart)
+			preflightPacing(paceCtx, srv, uri, realityStart)
 		}()
-		defer func() { cancel(); <-pacing }()
-		paths.launch = paths.prepareLaunch(ctx, *srv, network, limit)
+		defer func() { stopPacing(); <-pacing }()
+		paths.launch = paths.prepareLaunch(setup, *srv, network, limit)
 		paths.launch.Began = began
+	}
+	if err := setup.Err(); err != nil {
+		return err
 	}
 	cfgPath := utils.SingboxConfigPath()
 	if err := saveStartupConfig(paths, cfgPath, core.PreflightEngine, srv.IP, srv.IPv6); err != nil {
+		return err
+	}
+	if err := setup.Err(); err != nil {
 		return err
 	}
 	core.KillOrphanedSingboxes(cfgPath)
@@ -437,11 +452,12 @@ func runDaemon() error {
 			<-pacing
 		}
 	} else if srv.hasStandbyLeg() {
-		preflightPacing(ctx, srv, paths.reality.uri, realityStart)
+		preflightPacing(setup, srv, paths.reality.uri, realityStart)
 	}
 
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
+	if err := setup.Err(); err != nil {
+		return err
+	}
 
 	runErr := make(chan error, 1)
 	go func() {
@@ -479,8 +495,8 @@ func runDaemon() error {
 	}
 
 	select {
-	case sig := <-sigChan:
-		fmt.Printf("received %s, stopping\n", sig)
+	case <-setup.Done():
+		fmt.Printf("received %v, stopping\n", context.Cause(setup))
 	case err := <-runErr:
 		stopTune()
 		tune.Wait()

@@ -20,7 +20,7 @@ func init() {
 func (p startupPaths) interactiveTag(s core.BandwidthSchedule) string {
 	set := utils.ReadCeilingSetting()
 	if p.hy2.uri == "" || p.reality.uri == "" || !set.Tune || utils.ReadLegMode() != utils.LegAdaptive || !utils.InteractiveEnabled() ||
-		!s.HasRung(set.Down) || core.InteractiveRate(set.Down, s.RungUp(set.Down), false).Tag == "" {
+		!s.HasRung(set.Down) || set.Down < 4*core.WebDown {
 		return ""
 	}
 	return fmt.Sprintf("web-%x", time.Now().UnixNano())

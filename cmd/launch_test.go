@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -339,5 +341,65 @@ func TestRestartLaunchExpires(t *testing.T) {
 		if got.Down == 200 || got.Split || n > 1 || tc.key == "" && n != 0 {
 			t.Fatalf("invalid lease renewed: %+v calls=%d", got, n)
 		}
+	}
+}
+
+// Why: a stop request during the temporary engines' lifetime must reach their
+// contexts and unwind PID ownership. Only the isolated test child signals itself.
+func TestDaemonSignalDuringPreflight(t *testing.T) {
+	const flag = "MOLE_TEST_PREFLIGHT_STOP"
+	if os.Getenv(flag) == "" {
+		t.Setenv("HOME", t.TempDir())
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestDaemonSignalDuringPreflight$")
+		cmd.Env = append(os.Environ(), flag+"=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("preflight interrupted without cleanup: %v %s", err, out)
+		}
+		if _, err := os.Stat(utils.PIDPath()); !os.IsNotExist(err) {
+			t.Fatal("PID survived cancellation")
+		}
+		return
+	}
+	err := runDaemon(func(ctx context.Context, _ time.Time) error {
+		if pid, e := utils.ReadPID(); e != nil || pid != os.Getpid() {
+			t.Fatal("test daemon never owned its PID")
+		}
+		if e := syscall.Kill(os.Getpid(), syscall.SIGTERM); e != nil {
+			return e
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(3 * time.Second):
+			t.Fatal("startup context remained live")
+			return nil
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Why: no fixed upload budget is subtracted from either native session.
+// A low historical upload ratio must not suppress paired web calibration.
+func TestLaunchWebIndependentOfLegacyUpload(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	for _, err := range []error{utils.WriteLeg(utils.LegAdaptive), utils.SetInteractive(true), utils.WriteCeilingSetting(utils.CeilingSetting{Down: 100, Tune: true})} {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	p := startupPaths{hy2: nodeEndpoint{uri: "hy2"}, reality: nodeEndpoint{uri: "tcp"}}
+	s := core.BandwidthSchedule{OffDown: 150, OffUp: 3, PeakDown: 600}
+	if p.interactiveTag(s) == "" {
+		t.Fatal("legacy ratio disabled native web trial")
+	}
+	if err := utils.WriteCeilingSetting(utils.CeilingSetting{Down: 65, Tune: true}); err != nil {
+		t.Fatal(err)
+	}
+	if p.interactiveTag(s) != "" {
+		t.Fatal("insufficient download headroom")
 	}
 }

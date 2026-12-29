@@ -253,14 +253,9 @@ func (s BandwidthSchedule) HasRung(down int) bool {
 	return false
 }
 
-// RungUp returns the UP ceiling to pair with a given DOWN rung.
-//
-// The configured pairs win outright, so the clock-selected rungs keep exactly the
-// ceilings the operator measured. Intermediate rungs have no measured partner, so
-// they inherit the off-peak up:down ratio — hysteria2's Brutal wants both
-// directions declared, and holding the ratio keeps a pinned rung proportionate
-// rather than pairing, say, a 3 Mbps down with a 5 Mbps up. Never returns 0: a
-// zero up_mbps would silently drop that rung out of Brutal and back into BBR.
+// RungUp preserves the configured pairs and proportional intermediate
+// rates of the manual and clock ladders. Automatic startup members use
+// native upload congestion control independently of this legacy ratio.
 func (s BandwidthSchedule) RungUp(down int) int {
 	switch {
 	case down == s.OffDown && s.OffUp > 0:

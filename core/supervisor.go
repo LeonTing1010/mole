@@ -24,6 +24,7 @@ type Supervisor struct {
 	rebuilding  atomic.Bool
 	replan      func(context.Context, *Launch, bool) (*Launch, error)
 	launch      atomic.Pointer[Launch]
+	pending     *Launch // lifecycle worker only, until the replacement passes its gate
 	configPath  string
 	// onRulesChanged 重新编译域名 rule-set，返回域名条数。由 cmd 层注入以避开
 	// core→config 的循环依赖（config 已 import core）。nil = 关闭规则热更。

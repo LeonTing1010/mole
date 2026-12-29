@@ -223,10 +223,7 @@ func (p startupPaths) replanEngine(srv Server, cfgPath, network string) func(con
 		if next.launch != nil {
 			next.launch.Began = began
 		}
-		if err := saveStartupConfig(next, cfgPath, core.PreflightEngine, srv.IP, srv.IPv6); err != nil {
-			return nil, err
-		}
 		network = current
-		return next.launch, nil
+		return next.launch, saveStartupConfig(next, cfgPath, core.PreflightEngine, srv.IP, srv.IPv6)
 	}
 }

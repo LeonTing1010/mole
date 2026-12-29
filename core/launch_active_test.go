@@ -347,3 +347,35 @@ func TestRestartFollowsLiveLeg(t *testing.T) {
 		}
 	}
 }
+
+// Why: a bad local configuration or an engine that fails to start must not
+// turn a single network change into one large download per retry.
+func TestRestartBudgetAcrossFailedStarts(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	original := &Launch{Limit: 200, Down: 100, HY2: true}
+	stop := errors.New("local engine check rejected config")
+	measures := 0
+	s := NewSupervisor("", "fixture", SupervisorOpts{Launch: original,
+		Replan: func(_ context.Context, live *Launch, changed bool) (*Launch, error) {
+			if changed {
+				measures++
+				return &Launch{Limit: 200, Down: 50, HY2: true}, stop
+			}
+			if live == nil || live.Down != 50 {
+				t.Fatal("lost the pending budget")
+			}
+			return live, stop
+		},
+	})
+	for i := 1; i <= 2; i++ {
+		s.linkGeneration.Add(1)
+		for range 3 {
+			if err := s.restartEngine(context.Background()); err != stop || s.launch.Load() != original {
+				t.Fatal("unverified plan published", err)
+			}
+		}
+		if measures != i {
+			t.Fatalf("%d measurements for %d link changes", measures, i)
+		}
+	}
+}

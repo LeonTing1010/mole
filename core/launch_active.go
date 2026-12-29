@@ -196,10 +196,22 @@ func (s *Supervisor) restartChoice() *Launch {
 // workers to write selectors or report successful delivery.
 func (s *Supervisor) restartEngine(ctx context.Context) error {
 	link := s.linkGeneration.Load()
-	p := s.restartChoice()
+	p := s.pending
+	if p == nil {
+		p = s.restartChoice()
+	}
 	if s.replan != nil {
 		var err error
 		p, err = s.replan(ctx, p, p != nil && p.link != link)
+		// Keep an unverified choice private to this worker through local
+		// check, start and gate failures. Replan still checks the network,
+		// generation, current ceiling and expiry on every attempt.
+		s.pending = nil
+		if p != nil {
+			next := *p
+			next.link = link
+			s.pending = &next
+		}
 		if err != nil {
 			return err
 		}
@@ -224,6 +236,7 @@ func (s *Supervisor) restartEngine(ctx context.Context) error {
 		s.state.StartupMember, s.state.StartupSource, s.state.StartupElapsedMs = "", "", 0
 		s.stateMu.Unlock()
 	}
+	s.pending = nil
 	return nil
 }
 
