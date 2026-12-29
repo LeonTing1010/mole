@@ -191,3 +191,86 @@ func TestLaunchPilotConfirmation(t *testing.T) {
 		}
 	}
 }
+
+// Why: a 55.25 Mbps delivery used to round down to 30 even though 50
+// remains below 91% of it. A small integral rounding error must not cost
+// a whole extra rung. We still have to qualify the closer candidate.
+func TestLaunchDiscreteHeadroom(t *testing.T) {
+	s := BandwidthSchedule{OffDown: 150, PeakDown: 600}
+	for _, v := range []struct {
+		rate float64
+		want int
+	}{{55.25, 50}, {55.85, 50}, {58.45, 50}, {51, 30}, {40, 30}, {1.1, 1}} {
+		calls := 0
+		from, _, ok := CalibrateLaunch(s, 200, false, func(d int, _ bool) LaunchSample {
+			calls++
+			if calls == 1 {
+				return LaunchSample{Delivery: v.rate, Idle: 108 * time.Millisecond, Loaded: 357 * time.Millisecond}
+			}
+			if d != v.want {
+				t.Errorf("after %.2f tried %d, want %d", v.rate, d, v.want)
+			}
+			return LaunchSample{Delivery: float64(d), Idle: 108 * time.Millisecond, Loaded: 109 * time.Millisecond}
+		})
+		if !ok || from != v.want || calls != 2 {
+			t.Errorf("delivery=%.2f down=%d proof=%t calls=%d", v.rate, from, ok, calls)
+		}
+	}
+}
+
+// Why: one extra RTT near the end of a short full-rate transfer can make
+// a healthy link look a rung slower. Confirm it once under the same load.
+// A real queue or repeated miss never licenses the original high rate.
+func TestLaunchHealthyTailRetry(t *testing.T) {
+	s := BandwidthSchedule{OffDown: 150, PeakDown: 600}
+	for _, tc := range []struct {
+		name                string
+		idle, loaded        int
+		confirm             float64
+		wantTrial, wantDown int
+		proof               bool
+	}{
+		{"one RTT", 109, 109, 198, 200, 200, true},
+		{"repeated low", 109, 109, 152, 200, 100, false},
+		{"queue", 109, 220, 99, 100, 100, true},
+		{"more than one RTT", 65, 67, 99, 100, 100, true},
+		{"missing latency", 109, 0, 99, 100, 100, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			down, split, ok := CalibrateLaunch(s, 200, false, func(d int, _ bool) LaunchSample {
+				calls++
+				if calls == 1 {
+					return LaunchSample{Delivery: 152.61, Goodput: 121.94, Idle: time.Duration(tc.idle) * time.Millisecond, Loaded: time.Duration(tc.loaded) * time.Millisecond}
+				}
+				if d != tc.wantTrial {
+					t.Errorf("tried %d, want %d", d, tc.wantTrial)
+				}
+				return LaunchSample{Delivery: tc.confirm, Idle: 108 * time.Millisecond, Loaded: 109 * time.Millisecond}
+			})
+			if calls != 2 || down != tc.wantDown || split || ok != tc.proof {
+				t.Fatalf("calls=%d down=%d split=%t proof=%t", calls, down, split, ok)
+			}
+		})
+	}
+}
+
+// Why: with 106 ms RTT and a 600 Mbps ceiling the 8 MiB budget spans
+// barely one RTT. Staggering the second short request by a fixed fraction
+// of the transfer would make a valid loaded measurement impossible.
+func TestLaunchProbeSpacingFitsBudget(t *testing.T) {
+	const bytesPerStream = (8<<20 - 64<<10) / 4
+	for _, tc := range []struct {
+		rate int
+		idle time.Duration
+	}{{600, 106 * time.Millisecond}, {200, 250 * time.Millisecond}, {200, 106 * time.Millisecond}} {
+		d := launchProbeStep(tc.idle, bytesPerStream, tc.rate)
+		window := time.Duration(32*bytesPerStream) * time.Second / (time.Duration(tc.rate) * 1e6)
+		if d < 0 || tc.idle+2*d > window || window > 2*tc.idle && d < tc.idle/4 {
+			t.Errorf("rate=%d idle=%v spacing=%v window=%v", tc.rate, tc.idle, d, window)
+		}
+	}
+	if (LaunchSample{Idle: 2 * time.Second}).responsive(900 * time.Millisecond) {
+		t.Fatal("unhealthy idle accepted")
+	}
+}

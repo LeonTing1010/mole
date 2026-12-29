@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"math"
 	"net/http"
 	"net/http/httptrace"
 	"sync"
@@ -10,8 +11,8 @@ import (
 	"github.com/LeonTing1010/mole/utils"
 )
 
-// Goodput includes request time. Delivery starts at the first response byte,
-// and is used only to bound a second trial, never to claim a speedup.
+// Goodput includes request time. Delivery starts at the first response
+// byte and is used to qualify the rate, never to claim a speedup.
 type LaunchSample struct {
 	Idle, Loaded, Web time.Duration
 	Delivery, Goodput float64
@@ -29,12 +30,45 @@ func (s BandwidthSchedule) atMost(bound int) int {
 	return best
 }
 
+// Prefer the closest rung to 90% of the observed rate, leaving at least
+// 5% headroom. Forcing a floor at exactly 90% can discard a whole rung
+// because of measurement noise. The minimum available rung is 1 Mbps.
+func (s BandwidthSchedule) retryRung(limit int, delivery float64) int {
+	if delivery <= 0 || limit <= 1 {
+		return 0
+	}
+	var best int
+	target := .90 * delivery
+	for _, d := range s.Rungs() {
+		if d >= limit || float64(d) > .95*delivery && d > 1 {
+			break
+		}
+		if best == 0 || math.Abs(float64(d)-target) < math.Abs(float64(best)-target) {
+			best = d
+		}
+	}
+	return best
+}
+
+// With no queue signal, allow one repeat when a single round trip could
+// explain the shortfall. Use the entire payload budget to bound the extra
+// time conservatively, even if a pilot used part of it.
+func (m LaunchSample) closeToTarget(rate int) bool {
+	r := float64(rate)
+	if m.Delivery < .70*r || !m.responsive(m.Loaded) {
+		return false
+	}
+	megabits := min(r/2, float64(8<<20)*8/1e6)
+	return megabits*(1/m.Delivery-1/r) <= m.Idle.Seconds()
+}
+
 func (s BandwidthSchedule) SafeStart(limit int) int {
 	return s.atMost(min(limit, DefaultDownMbps))
 }
 
 func (m LaunchSample) responsive(wait time.Duration) bool {
-	return m.Idle > 0 && wait > 0 && wait <= time.Duration(utils.DialSlowMs)*time.Millisecond && wait <= m.Idle+max(50*time.Millisecond, m.Idle/2)
+	maxWait := time.Duration(utils.DialSlowMs) * time.Millisecond
+	return m.Idle > 0 && m.Idle <= maxWait && wait > 0 && wait <= maxWait && wait <= m.Idle+max(50*time.Millisecond, m.Idle/2)
 }
 
 // CalibrateLaunch tries one fixed envelope, then at most one correction.
@@ -50,7 +84,20 @@ func CalibrateLaunch(s BandwidthSchedule, limit int, interactive bool, trial fun
 	if adequate && x.responsive(x.Loaded) {
 		return limit, false, true
 	}
-	lower := s.atMost(min(limit-1, int(.9*x.Delivery)))
+	if !adequate && x.closeToTarget(limit) {
+		y := trial(limit, false)
+		if y.Delivery >= .85*float64(limit) && y.responsive(y.Loaded) {
+			return limit, false, true
+		}
+		if y.Delivery > 0 {
+			return max(1, s.retryRung(limit, min(x.Delivery, y.Delivery))), false, false
+		}
+		if y.retryLimit > 0 {
+			safe = s.atMost(min(safe, y.retryLimit))
+		}
+		return safe, false, false
+	}
+	lower := s.retryRung(limit, x.Delivery)
 	if x.Delivery <= 0 {
 		lower = s.atMost(min(limit-1, safe, x.retryLimit))
 	}
@@ -81,11 +128,22 @@ func launchPilot(ctx context.Context, c *http.Client, url string) float64 {
 	var first time.Time
 	trace := &httptrace.ClientTrace{GotFirstResponseByte: func() { first = time.Now() }}
 	_, err := bulkConcurrent(httptrace.WithClientTrace(ctx, trace), c, url, 1, launchPilotBytes)
+	if err != nil || ctx.Err() != nil || first.IsZero() {
+		return 0
+	}
 	elapsed := time.Since(first)
-	if err != nil || ctx.Err() != nil || first.IsZero() || elapsed <= 0 {
+	if elapsed <= 0 {
 		return 0
 	}
 	return float64(launchPilotBytes*8) / 1e6 / elapsed.Seconds()
+}
+
+func launchProbeStep(idle time.Duration, size, rate int) time.Duration {
+	window := time.Duration(size) * time.Second * 32 / (time.Duration(rate) * 1e6)
+	// Keep an RTT plus a little scheduling slack for the final response.
+	// If the transfer spans only one RTT, release all probes together.
+	room := max(0, window-idle-idle/10)
+	return min(idle/3, window/6, room/2)
 }
 
 // MeasureLaunch uses fixed, authenticated node forwarders only. Keep the
@@ -140,7 +198,7 @@ func MeasureLaunch(ctx context.Context, url, web string, rate int) LaunchSample 
 	var main, other [3]time.Duration
 	var wg sync.WaitGroup
 	// All three probes must get a chance to finish during a fast transfer.
-	step := min(m.Idle/3, time.Duration(size)*time.Second*32/(time.Duration(rate)*1e6*6))
+	step := launchProbeStep(m.Idle, size, rate)
 	for i := range main {
 		for j, target := range []string{url, web} {
 			if target == "" {
