@@ -73,12 +73,16 @@ const LegGateInboundTag = "gate-hy2-in"
 // the handshake — which is the thing the fresh-dial arm is counting, and
 // therefore the thing the other leg has to be judged on too.
 func LegProbe(port, timeoutMs int) (time.Duration, error) {
+	return legProbeContext(context.Background(), port, timeoutMs)
+}
+
+func legProbeContext(ctx context.Context, port, timeoutMs int) (time.Duration, error) {
 	start := time.Now()
-	res, err := brutalGET(fmt.Sprintf("http://127.0.0.1:%d/reachable", port), timeoutMs)
+	res, err := keeperGET(ctx, fmt.Sprintf("http://127.0.0.1:%d/reachable", port), timeoutMs)
 	var status *keeperHTTPError
 	if errors.As(err, &status) && status.Status == http.StatusNotFound {
 		// Older nodes have only /health. Keep their stricter pacing check.
-		_, err = brutalGET(fmt.Sprintf("http://127.0.0.1:%d/health", port), timeoutMs)
+		_, err = keeperGET(ctx, fmt.Sprintf("http://127.0.0.1:%d/health", port), timeoutMs)
 	} else if err == nil && !res.Reachable {
 		err = fmt.Errorf("keeper did not confirm transport delivery")
 	}

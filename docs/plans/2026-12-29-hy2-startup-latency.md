@@ -1,0 +1,8 @@
+# HY2 startup latency
+
+Baseline 138bdb5 supports a fixed first adaptive rung with native upload. Keep that setting, the normal IPv4 preference, both address families at the exit and existing route and failover policy. The older tasks about health classification and forced bandwidth changes are separate.
+
+1. On an adaptive dual-stack start, tolerate an isolated lost first UDP reply on the preferred endpoint within the original first-round deadline. Keep the original attempt alive. A prompt answer or refusal needs no extra attempt. Preserve the IPv6 fallback, independent TCP selection, later rounds, manual modes and cancellation. Test with a simulated clock and a local asymmetric UDP fixture.
+2. On HY2 startup, overlap the keeper and external HTTPS checks over the selected member. Both must succeed before publishing a verified route. Keep TLS and body validation, old keeper support, failure handling, and independent CONNECT-IP qualification. Use deterministic overlap, error, stop and cancellation tests. Check the effect on cold sessions separately from total engine startup.
+3. Test the initial receive window and its growth limit independently in isolated clients. Preserve the default unless held-out transfers improve median full-request throughput by at least 8% with acceptable latency, first-segment throughput and last-half speed. No calibration traffic during normal startup.
+4. Use isolated HOME, native configuration checks, go vet and the full project performance gate. Retain private records outside Git. Back up the installed binary, validate its replacement and confirm the running selectors and processes are unchanged. Restore the previous file if installation validation fails. Do not reconnect the VPN or change any remote service.

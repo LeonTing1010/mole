@@ -38,6 +38,43 @@ func (s *Supervisor) matchesLaunch(ctx context.Context, p Launch) bool {
 	return s.clash.selected(ctx, WebSelector, want)
 }
 
+// The keeper and HTTPS forwarders use the same selected HY2 session.
+// Start both while it is connecting. We need both successes, and a failure
+// must release the other request before we choose a different member.
+func checkLaunchDelivery(parent context.Context, stop <-chan struct{}, keeper, exit func(context.Context) (time.Duration, error)) (time.Duration, error) {
+	select {
+	case <-stop:
+		return 0, errObsoleteLegDecision
+	case <-parent.Done():
+		return 0, parent.Err()
+	default:
+	}
+	ctx, cancel := context.WithCancelCause(parent)
+	defer cancel(nil)
+	results := make(chan legMeasurement, 2)
+	for _, check := range []func(context.Context) (time.Duration, error){keeper, exit} {
+		go func() {
+			delay, err := check(ctx)
+			results <- legMeasurement{delay: delay, err: err}
+		}()
+	}
+	var delay time.Duration
+	for remaining := 2; remaining > 0; {
+		select {
+		case <-stop:
+			cancel(errObsoleteLegDecision)
+			stop = nil
+		case r := <-results:
+			remaining--
+			delay = max(delay, r.delay)
+			if r.err != nil {
+				cancel(r.err)
+			}
+		}
+	}
+	return delay, context.Cause(ctx)
+}
+
 // Activate only after the real selectors AND the actual engine exit have
 // answered. The disposable engine cannot donate its live sockets. Cold QUIC
 // establishment belongs here, before the parent sees a ready state.
@@ -66,11 +103,17 @@ func (s *Supervisor) activateLaunch(ctx context.Context, plan *Launch, link uint
 		return fmt.Errorf("initial engine selection differs from startup config")
 	}
 	check := func(hy2 bool) (time.Duration, error) {
-		port := BrutalKeeperPort
-		if hy2 {
-			port = LegGatePort
+		if !hy2 {
+			return s.probeLeg(BrutalKeeperPort)
 		}
-		return s.probeLeg(port)
+		if !s.verifyLegEgress || s.legProbeFn != nil {
+			return s.probeLeg(LegGatePort)
+		}
+		return checkLaunchDelivery(ctx, s.stopCh, func(ctx context.Context) (time.Duration, error) {
+			return legProbeContext(ctx, LegGatePort, s.probeTimeMs)
+		}, func(ctx context.Context) (time.Duration, error) {
+			return legEgressProbeContext(ctx, LegGatePort, s.probeTimeMs)
+		})
 	}
 	delay, err := check(p.HY2)
 	if !current() {

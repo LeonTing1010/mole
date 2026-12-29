@@ -170,6 +170,13 @@ actual throughput depends on the path. CONNECT-IP primary mode
 does not use HY2. Run `mole ceiling tune` to restore automatic selection.
 A numeric pin or `auto` also clears the requested start rate.
 
+For a dual-stack node, adaptive startup checks both address families.
+If the preferred HY2 probe is still pending after 250 ms, Mole sends one
+more probe to that address within the same 800 ms first round. Either
+reply can confirm the preferred path. The production HY2 session then
+checks the node and the HTTPS exit concurrently. Both must succeed before
+Mole marks it ready. See the [startup timing results](docs/performance/2026-12-29-hy2-startup-latency.md).
+
 Automatic startup selection works as follows.
 
 1. Before DNS takeover, a temporary engine checks authenticated HTTPS

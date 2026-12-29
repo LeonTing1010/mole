@@ -104,11 +104,51 @@ type startupPaths struct {
 // the VPS is not yet programmed while the gateway is already reachable.
 var probeRoundTimeouts = []time.Duration{800 * time.Millisecond, 1500 * time.Millisecond, 2500 * time.Millisecond}
 
+// A lost first UDP request can otherwise select the secondary address for
+// the whole session. Leave the first socket open for late replies and give
+// a single additional attempt only the remainder of the same round.
+func preferredHY2Reachable(parent context.Context, budget time.Duration, check func(context.Context, time.Duration) bool) bool {
+	ctx, cancel := context.WithTimeout(parent, budget)
+	var pending sync.WaitGroup
+	defer pending.Wait()
+	defer cancel()
+
+	deadline, _ := ctx.Deadline()
+	results := make(chan bool, 2)
+	start := func() {
+		pending.Go(func() {
+			left := time.Until(deadline)
+			results <- left > 0 && ctx.Err() == nil && check(ctx, left)
+		})
+	}
+	start()
+	select {
+	case ok := <-results:
+		return ok && ctx.Err() == nil
+	case <-ctx.Done():
+		return false
+	case <-time.After(250 * time.Millisecond):
+	}
+	start()
+	for range 2 {
+		select {
+		case ok := <-results:
+			if ok {
+				return ctx.Err() == nil
+			}
+		case <-ctx.Done():
+			return false
+		}
+	}
+	return false
+}
+
 func selectStartupPaths(ctx context.Context, srv Server, probe func(context.Context, string, string, time.Duration) (time.Duration, utils.ProbeVerdict, error)) (startupPaths, error) {
 	if err := ctx.Err(); err != nil {
 		return startupPaths{}, err
 	}
-	if utils.ReadLegMode() == utils.LegAdaptive && masquePreference(srv) == "primary" {
+	adaptive := utils.ReadLegMode() == utils.LegAdaptive
+	if adaptive && masquePreference(srv) == "primary" {
 		return primaryStartup(srv)
 	}
 	var paths startupPaths
@@ -129,10 +169,16 @@ func selectStartupPaths(ctx context.Context, srv Server, probe func(context.Cont
 	}
 
 	pick := func(leg string, candidates []nodeEndpoint) (nodeEndpoint, bool) {
-		for _, timeout := range probeRoundTimeouts {
+		for round, timeout := range probeRoundTimeouts {
 			picked, ok := firstReachable(ctx, candidates, func(ctx context.Context, candidate nodeEndpoint) bool {
-				_, verdict, _ := probe(ctx, leg, candidate.addr, timeout)
-				return verdict == utils.ProbeAlive
+				check := func(ctx context.Context, limit time.Duration) bool {
+					_, verdict, _ := probe(ctx, leg, candidate.addr, limit)
+					return verdict == utils.ProbeAlive
+				}
+				if adaptive && leg == "hy2" && round == 0 && len(candidates) == 2 && candidate == candidates[0] {
+					return preferredHY2Reachable(ctx, timeout, check)
+				}
+				return check(ctx, timeout)
 			})
 			if ok {
 				return picked, true

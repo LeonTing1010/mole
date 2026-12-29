@@ -37,6 +37,10 @@ func legEgressClient(forwardAddr string, timeout time.Duration) *http.Client {
 }
 
 func LegEgressProbe(keeperPort, timeoutMs int) (time.Duration, error) {
+	return legEgressProbeContext(context.Background(), keeperPort, timeoutMs)
+}
+
+func legEgressProbeContext(parent context.Context, keeperPort, timeoutMs int) (time.Duration, error) {
 	if keeperPort != BrutalKeeperPort && keeperPort != LegGatePort {
 		return 0, fmt.Errorf("unknown keeper port %d", keeperPort)
 	}
@@ -44,7 +48,7 @@ func LegEgressProbe(keeperPort, timeoutMs int) (time.Duration, error) {
 		return 0, fmt.Errorf("invalid egress timeout")
 	}
 	timeout := time.Duration(timeoutMs) * time.Millisecond
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	return raceEgress(ctx, LegEgressTargets(), func(ctx context.Context, target LegEgressTarget) (time.Duration, error) {
 		return probeEgressTarget(ctx, keeperPort, target, timeout)
