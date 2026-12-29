@@ -6,13 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
-	"path/filepath"
 	"runtime"
 	"sync"
 	"syscall"
@@ -200,14 +198,8 @@ func runParent() error {
 	}
 
 	// Wait for the daemon to write its state (indicates sing-box came up).
-	// 100s, not 30s: cold-start init is serial — PF restore of the direct
-	// exemptions plus the CN CIDR list, a pre-flight round-trip to the brutal
-	// keeper (which waits up to 65s for a freshly deployed node to finish
-	// building the optional module) — and on 2026-11-07 it took ~12s on this
-	// machine, so the CLI reported "did not come up" for a daemon that was
-	// healthy seconds later. A slow start is not a failed start; the daemon
-	// keeps running past this timeout either way, so waiting longer only
-	// removes the false alarm.
+	// Leave time for endpoint selection, optional calibration, PF and
+	// the production DNS and exit checks. A timeout does not kill the child.
 	if err := waitForDaemonReady(pid, 100*time.Second); err != nil {
 		return fmt.Errorf("daemon did not come up: %w (see %s)", err, utils.LogPath())
 	}
@@ -217,6 +209,7 @@ func runParent() error {
 	// intended: the daemon is what actually re-checked the key, and it is the
 	// same line `mole status` will show, so there is one answer and not two.
 	if st, err := utils.ReadState(); err == nil {
+		printLaunch(st)
 		printLidDestroy(st)
 	}
 	fmt.Printf("📄 Logs:   %s\n", utils.LogPath())
@@ -235,7 +228,7 @@ func saveStartupConfig(paths startupPaths, path string, check func(string) error
 		return fmt.Errorf("build config: %w", err)
 	}
 	setting, mode := utils.ReadCeilingSetting(), utils.ReadLegMode()
-	if setting.Tune {
+	if setting.Tune && paths.launch == nil {
 		cfg.EnableStartupTune()
 		cfg.EnableInteractive(paths.webTag)
 	}
@@ -254,6 +247,7 @@ func saveStartupConfig(paths startupPaths, path string, check func(string) error
 // runDaemon is the detached child: it takes over DNS, starts sing-box, and
 // runs the supervisor until SIGTERM/SIGINT.
 func runDaemon() error {
+	began := time.Now()
 	// Serialize the complete engine lifetime, including configuration publication.
 	lock, err := os.OpenFile(utils.PIDPath()+".lock", os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
@@ -285,6 +279,43 @@ func runDaemon() error {
 		return err
 	}
 	paths.webTag = paths.interactiveTag(srv.Schedule())
+	// Calibrate with the same socket limits the production engine will use.
+	// Raise UDP socket buffers so hy2/QUIC can saturate the link on macOS, and
+	// stop the interface AQM from turning Wi-Fi congestion into a killed QUIC
+	// connection. See netTuning.
+	if err := utils.TuneNetworkStack(); err != nil {
+		fmt.Printf("⚠️  network stack tuning failed: %v\n", err)
+	}
+	defer utils.RestoreNetworkStack()
+
+	limit := paths.launchLimit(srv.Schedule())
+	network := ""
+	if limit > 0 || srv.RealityRateAuto && srv.RealityDownMbps > 0 && srv.hasStandbyLeg() {
+		network = core.StartupNetworkKey(ctx)
+	}
+	realityStart := srv.RealityDownMbps
+	if srv.RealityRateAuto && realityStart > 0 && srv.hasStandbyLeg() {
+		ceiling := srv.Schedule().RealityRateCeiling(realityStart)
+		if saved := utils.ReadTunedRealityRate(srv.Name, network, realityStart); saved > 0 && saved <= ceiling {
+			realityStart = saved
+		}
+		realityStart = min(realityStart, ceiling)
+	}
+
+	// The independent non-mux helper may wait for an optional TCP module.
+	// It must not delay an already qualified UDP route or race a rate push.
+	var pacing chan struct{}
+	if srv.hasStandbyLeg() && limit > 0 {
+		pacing = make(chan struct{})
+		uri := paths.reality.uri
+		go func() {
+			defer close(pacing)
+			preflightPacing(ctx, srv, uri, realityStart)
+		}()
+		defer func() { cancel(); <-pacing }()
+		paths.launch = paths.prepareLaunch(ctx, *srv, network, limit)
+		paths.launch.Began = began
+	}
 	cfgPath := utils.SingboxConfigPath()
 	if err := saveStartupConfig(paths, cfgPath, core.PreflightEngine, srv.IP, srv.IPv6); err != nil {
 		return err
@@ -301,14 +332,6 @@ func runDaemon() error {
 	if err := utils.TakeOverDNS(); err != nil {
 		return fmt.Errorf("DNS takeover failed: %w", err)
 	}
-
-	// Raise UDP socket buffers so hy2/QUIC can saturate the link on macOS, and
-	// stop the interface AQM from turning Wi-Fi congestion into a killed QUIC
-	// connection. See netTuning.
-	if err := utils.TuneNetworkStack(); err != nil {
-		fmt.Printf("⚠️  network stack tuning failed: %v\n", err)
-	}
-	defer utils.RestoreNetworkStack()
 
 	// Arm the PF kill switch BEFORE sing-box starts: foreign egress is only
 	// allowed through the tunnel, so there is no window — not even during
@@ -347,17 +370,10 @@ func runDaemon() error {
 	// the same pattern as ssh keys and kubeconfig; persistence is the
 	// default and matches how users expect a long-term credential to work.
 
-	realityStart := srv.RealityDownMbps
-	if srv.RealityRateAuto && realityStart > 0 && srv.hasStandbyLeg() {
-		ceiling := srv.Schedule().RealityRateCeiling(realityStart)
-		network := core.RealityNetworkKey(ctx)
-		if saved := utils.ReadTunedRealityRate(srv.Name, network, realityStart); saved > 0 && saved <= ceiling {
-			realityStart = saved
-		}
-		realityStart = min(realityStart, ceiling)
-	}
-
 	sup := core.NewSupervisor(cfgPath, srv.Name, core.SupervisorOpts{
+		Launch:      paths.launch,
+		PacingReady: pacing,
+		Replan:      paths.replanEngine(*srv, cfgPath, network),
 		// Direct UDP probe to the VPS hy2 endpoint — avoids the DNS-loop bug
 		// where DoT-to-1.1.1.1 hiccups got misread as VPS death and reported a
 		// healthy VPS as down in `mole status`.
@@ -414,12 +430,13 @@ func runDaemon() error {
 		VerifyServerGone: verifyActiveServerGone,
 	})
 
-	// Install the node's pacing rule BEFORE the production engine exists.
-	// TCP Brutal classifies only sockets created after the rule is in place, and
-	// the engine's mux pool is long-lived: a session dialled before the first
-	// successful push keeps the kernel default (bbr) until it is torn down, so
-	// the whole tunnel stays unpaced even though every later push succeeds.
-	if srv.hasStandbyLeg() {
+	// A primary REALITY path must not open a long-lived multiplexed
+	// socket before the pacing attempt finishes. HY2 needs no such socket.
+	if pacing != nil {
+		if paths.launch == nil || !paths.launch.HY2 {
+			<-pacing
+		}
+	} else if srv.hasStandbyLeg() {
 		preflightPacing(ctx, srv, paths.reality.uri, realityStart)
 	}
 
@@ -444,6 +461,13 @@ func runDaemon() error {
 	tuneCtx, stopTune := context.WithCancel(ctx)
 	if tuneOnStart && srv.BrutalGain == 0 && srv.hasStandbyLeg() {
 		tune.Go(func() {
+			if pacing != nil {
+				select {
+				case <-pacing:
+				case <-tuneCtx.Done():
+					return
+				}
+			}
 			url := fmt.Sprintf("http://127.0.0.1:%d", core.BrutalKeeperPort)
 			result, err := tuneGain(tuneCtx, url, srv, true)
 			if err != nil {
@@ -526,87 +550,41 @@ func preflightPacing(ctx context.Context, srv *Server, uri string, rate int) {
 			return
 		}
 	}
-	bin, err := exec.LookPath("sing-box")
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	bin, err := core.QualifiedEngine(ctx)
 	if err != nil {
 		return
 	}
 	out, err := config.ParseOutbound(uri)
+	if err != nil || out.Type != "vless" || out.TLS == nil || out.TLS.Reality == nil {
+		log.Print("brutal preflight: standby identity unusable")
+		return
+	}
+	out.Tag, out.Multiplex = core.RealityRateLegTag, nil
+	probe, err := newProbeEngine(ctx, *srv, bin, []probeTarget{{group: out.Tag, out: *out, keeper: true}})
 	if err != nil {
-		log.Printf("brutal preflight: standby identity unusable: %v", err)
+		log.Print("brutal preflight: isolated engine unavailable")
 		return
 	}
-	out.Tag = "rate-leg"
-	out.Multiplex = nil
-
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		log.Printf("brutal preflight: no local port: %v", err)
-		return
-	}
-	port := l.Addr().(*net.TCPAddr).Port
-	l.Close()
-
-	dir, err := os.MkdirTemp("", "mole-rate-")
-	if err != nil {
-		log.Printf("brutal preflight: %v", err)
-		return
-	}
-	defer os.RemoveAll(dir)
-	cfg := map[string]any{
-		"log": map[string]any{"level": "error"},
-		"inbounds": []any{map[string]any{
-			"type": "direct", "tag": "rate", "listen": "127.0.0.1", "listen_port": port,
-			"override_address": "127.0.0.1", "override_port": core.BrutalKeeperPort,
-		}},
-		"outbounds": []any{out, map[string]any{"type": "direct", "tag": "direct"}},
-		"route": map[string]any{
-			"rules": []any{map[string]any{"inbound": []string{"rate"}, "action": "route", "outbound": out.Tag}},
-			"final": "direct",
-		},
-	}
-	data, err := json.Marshal(cfg)
-	if err != nil {
-		return
-	}
-	path := filepath.Join(dir, "config.json")
-	if err := os.WriteFile(path, data, 0600); err != nil {
-		log.Printf("brutal preflight: %v", err)
-		return
-	}
-	logFile, err := os.OpenFile(filepath.Join(dir, "engine.log"), os.O_CREATE|os.O_WRONLY, 0600)
-	if err != nil {
-		log.Printf("brutal preflight: %v", err)
-		return
-	}
-	defer logFile.Close()
-	cmd := exec.CommandContext(ctx, bin, "run", "-c", path)
-	cmd.Stdout, cmd.Stderr = logFile, logFile
-	if err := cmd.Start(); err != nil {
-		log.Printf("brutal preflight: engine did not start: %v", err)
-		return
-	}
-	defer func() {
-		_ = cmd.Process.Kill()
-		_, _ = cmd.Process.Wait()
-	}()
-	select {
-	case <-ctx.Done():
-		return
-	case <-time.After(250 * time.Millisecond):
-	}
+	defer probe.Close()
+	port := probe.paths[out.Tag][0].tuningPort
 
 	// A freshly deployed node installs the optional module asynchronously and
 	// can take a minute to build it; waiting here is what stops that minute
 	// from pinning the entire session to bbr. We cap the wait at 15s because
 	// supervisor retries the push on its own schedule (minutes, not an hour)
 	// and we'd rather hand off to it than hold up the engine. The throwaway
-	// engine and its /rate forwarder are garbage-collected below the same
-	// deferred Kill even if we bail early.
+	// engine is joined even on cancellation.
 	const preflightMaxWait = 15 * time.Second
-	deadline := time.Now().Add(preflightMaxWait)
+	deadline, _ := ctx.Deadline()
 	warned := false
 	for {
-		res, err := core.PushBrutalRateViaWithGain(port, rate, gain, 5000)
+		if ctx.Err() != nil {
+			return
+		}
+		remaining := max(1, min(5000, int(time.Until(deadline).Milliseconds())))
+		res, err := core.PushBrutalRateViaWithGain(port, rate, gain, remaining)
 		if !warned && (err != nil || res.Applied == 0) {
 			detail := "keeper did not confirm the rule"
 			if err != nil {
@@ -685,8 +663,8 @@ func waitForDaemonReady(pid int, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 
 	for {
-		// Check state file first (indicates sing-box started successfully)
-		if st, err := utils.ReadState(); err == nil && st.PID == pid {
+		// A live PID alone says nothing about delivery on the selected leg.
+		if st, err := utils.ReadState(); err == nil && st.PID == pid && !st.PathRechecking {
 			return nil
 		}
 

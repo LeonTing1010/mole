@@ -19,6 +19,12 @@ type webProfile struct {
 }
 
 func (s *Supervisor) rateTag(setting utils.CeilingSetting, down int) string {
+	if p := s.launchPlan(setting); p != nil && down <= p.Down {
+		return NativeMember(down, p.Split && down == p.Down && s.electedHy2() && utils.InteractiveEnabled())
+	}
+	if p := s.launch.Load(); p != nil && s.startupPolicy(setting) && down <= p.Down {
+		return NativeMember(down, false)
+	}
 	p := s.web.Load()
 	if p != nil && p.link == s.linkGeneration.Load() && p.seed == setting.Down && setting.Tune &&
 		s.electedHy2() && s.adaptiveEnabled() && utils.InteractiveEnabled() {
@@ -40,6 +46,13 @@ func (s *Supervisor) rateTag(setting utils.CeilingSetting, down int) string {
 // Probe outside the decision lock. Lost web egress rejoins the main path.
 // Discard evidence across rung, link, preference and health changes.
 func (s *Supervisor) webTarget(ctx context.Context, now time.Time, setting utils.CeilingSetting, backoff int, member string) string {
+	if s.startupPolicy(setting) {
+		down := BandwidthRungMbps(member)
+		if down == 0 {
+			return member
+		}
+		return s.rateTag(setting, down)
+	}
 	if s.webTag == "" {
 		return member
 	}

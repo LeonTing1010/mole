@@ -376,14 +376,18 @@ func buildProxyOutbounds(serverURI, standbyURI string, outbound *OutboundConfig)
 	// between. With a standby leg there always is, even on a server with no
 	// ladder at all, so that path builds a two-member selector rather than
 	// falling back to the bare outbound the route would otherwise target.
+	clockMember := ""
 	selectOver := func(members []string, rungs []OutboundConfig, def string) []OutboundConfig {
 		out := make([]OutboundConfig, 1, len(rungs)+2)
 		out = append(out, rungs...)
 		if standby != nil {
 			if outbound.Type == "hysteria2" {
+				if clockMember == "" {
+					clockMember = members[0]
+				}
 				out = append(out, OutboundConfig{
 					Type: "selector", Tag: core.Hy2ProbeSelectorTag,
-					Outbounds: append([]string(nil), members...), Default: members[len(members)-1],
+					Outbounds: append([]string(nil), members...), Default: clockMember,
 				})
 			}
 			members = append(members, standby.Tag)
@@ -445,6 +449,7 @@ func buildProxyOutbounds(serverURI, standbyURI string, outbound *OutboundConfig)
 	// With a REALITY leg present it is the default: it is the primary, and a
 	// tunnel that came up on the ladder would run its first minute — until the
 	// supervisor's first tick — on the leg measured failing ten times a day.
+	clockMember = sched.Member(time.Now())
 	gate := members[len(members)-1]
 	if standby != nil {
 		return selectOver(members, ladder, standby.Tag), core.Hy2ProbeSelectorTag

@@ -283,18 +283,15 @@ func readDirectIPCache() directIPCache {
 	return c
 }
 
-// DefaultPhysicalInterface picks the interface real traffic leaves through —
-// up, non-loopback, carrying a global unicast IPv4, and not one of macOS's
-// virtual/utility interfaces. Prefers en0 (the Mac's primary interface) when
-// it qualifies. The TUN (utunN) is explicitly excluded: the whole point of
-// every caller is to get outside it.
+// Prefer the routed uplink when several physical interfaces are usable.
+// Never accept a TUN as the result of a route lookup.
 func DefaultPhysicalInterface() (*net.Interface, error) {
 	ifs, err := net.Interfaces()
 	if err != nil {
 		return nil, err
 	}
 	virtual := []string{"lo", "utun", "gif", "stf", "awdl", "llw", "bridge", "ap", "anpi", "vmenet", "feth"}
-	var first *net.Interface
+	var candidates []*net.Interface
 	for i := range ifs {
 		ifi := ifs[i]
 		if ifi.Flags&net.FlagUp == 0 || ifi.Flags&net.FlagLoopback != 0 {
@@ -310,17 +307,34 @@ func DefaultPhysicalInterface() (*net.Interface, error) {
 		if skip || !hasGlobalIPv4(&ifi) {
 			continue
 		}
-		if ifi.Name == "en0" {
-			return &ifs[i], nil
-		}
-		if first == nil {
-			first = &ifs[i]
-		}
+		candidates = append(candidates, &ifs[i])
 	}
-	if first == nil {
+	if len(candidates) == 0 {
 		return nil, fmt.Errorf("no up physical interface with an IPv4 address")
 	}
-	return first, nil
+	return routedPhysical(candidates, func() string {
+		ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+		defer cancel()
+		_, name, _ := DefaultGatewayContext(ctx)
+		return name
+	}), nil
+}
+
+func routedPhysical(available []*net.Interface, lookup func() string) *net.Interface {
+	first := available[0]
+	if len(available) == 1 {
+		return first
+	}
+	routed := lookup()
+	for _, ifi := range available {
+		if ifi.Name == routed {
+			return ifi
+		}
+		if ifi.Name == "en0" {
+			first = ifi
+		}
+	}
+	return first
 }
 
 func hasGlobalIPv4(ifi *net.Interface) bool {

@@ -6,9 +6,14 @@ import (
 	"github.com/LeonTing1010/mole/utils"
 )
 
-// Launch is an immutable choice for a single engine start. Limit belongs
-// to the operator. Down is the selected aggregate, including any web lane.
+const LaunchLifetime = time.Hour
+
+// Launch holds the choice for one engine start. Down is the aggregate
+// including any web lane. Limit is the separate operator ceiling.
 type Launch struct {
+	Measured    time.Time
+	Began       time.Time
+	link        uint64
 	Limit, Down int
 	HY2, Split  bool
 	Source      string
@@ -29,7 +34,7 @@ func NativeMember(down int, split bool) string {
 // fresh, warm exchange on the actual selected member. A hit never renews age.
 func (s BandwidthSchedule) ReuseLaunch(p utils.StartupProfile, key string, limit int, web bool, warm func(int, bool) time.Duration) bool {
 	age := time.Since(p.Measured)
-	if key == "" || p.Key != key || age < 0 || age >= time.Hour || !s.HasRung(p.Down) || p.Down > limit || p.Goodput <= 0 ||
+	if key == "" || p.Key != key || age < 0 || age >= LaunchLifetime || !s.HasRung(p.Down) || p.Down > limit || p.Goodput <= 0 ||
 		p.Idle <= 0 || p.Idle > time.Duration(utils.DialSlowMs)*time.Millisecond {
 		return false
 	}

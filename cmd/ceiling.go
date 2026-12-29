@@ -17,8 +17,9 @@ var ceilingCmd = &cobra.Command{
 	Long: `Pin the hysteria2 Brutal ceiling to one of the ladder's rungs, or hand control
 back to the clock with "auto". "tune" uses the current ceiling as the starting
 point for a download comparison on each startup in Hysteria2 mode. With
-"mole leg adaptive" it sets the upper limit for idle comparisons between
-nearby HY2 rates. A numeric pin disables both forms of tuning.
+"mole leg adaptive" it sets the upper limit for a pre-start calibration.
+Cold paths use up to 16 MiB of synthetic downloads. A numeric pin disables
+both forms of tuning.
 
 The switch is a single Clash-API call against a pre-built outbound, so the TUN,
 DNS and in-flight connections are untouched — no reconnect, no dropped packets.
@@ -62,7 +63,7 @@ func runCeiling(_ *cobra.Command, args []string) error {
 			return fmt.Errorf("enable startup ceiling tuning: %w", err)
 		}
 		if utils.ReadLegMode() == utils.LegAdaptive {
-			fmt.Printf("Adaptive HY2 tuning requested (limit %d Mbps). The probe route loads on mole up.\n", seed)
+			fmt.Printf("Adaptive HY2 tuning requested (limit %d Mbps). Startup selection takes effect at the next normal start.\n", seed)
 			return nil
 		}
 		fmt.Printf("Startup Hysteria2 tuning enabled (seed: %d Mbps). Applies on the next mole up.\n", seed)
@@ -161,7 +162,7 @@ func printCeiling(srv *Server, sched core.BandwidthSchedule, rungs []int) {
 	}
 	fmt.Printf("Rungs:   %s\n", formatRungs(rungs))
 	fmt.Println("         mole ceiling <mbps>   pin one")
-	fmt.Println("         mole ceiling tune     tune at startup or while adaptive HY2 is idle")
+	fmt.Println("         mole ceiling tune     select the startup rate within the current limit")
 	fmt.Println("         mole ceiling auto     back to the clock")
 }
 

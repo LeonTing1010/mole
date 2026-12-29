@@ -44,6 +44,12 @@ func (cfg *SingboxConfig) EnableInteractive(webTag string) {
 	}
 	web.Tag, web.DownMbps, web.UpMbps = webTag, core.WebDown, core.WebUp
 	cfg.Outbounds = append(cfg.Outbounds, extra...)
+	cfg.enableWebRoute(web)
+}
+
+// Both startup and legacy sessions refine the existing decisions in place.
+func (cfg *SingboxConfig) enableWebRoute(web OutboundConfig) {
+	webTag := web.Tag
 	cfg.Outbounds = append(cfg.Outbounds, web, OutboundConfig{Type: "selector", Tag: core.WebSelector, Default: core.ProxySelectorTag, Outbounds: []string{core.ProxySelectorTag, webTag}})
 
 	// Refine each original decision in place. A bare rule at the head would

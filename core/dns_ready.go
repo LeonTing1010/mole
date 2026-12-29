@@ -73,3 +73,19 @@ func waitDNSReady(ctx context.Context, addr string, hosts []string, exited <-cha
 		}
 	}
 }
+
+func waitEngineReady(ctx context.Context, addr string, exited <-chan struct{}) error {
+	if addr != "" {
+		return waitDNSReady(ctx, addr, []string{"www.baidu.com", "example.com"}, exited)
+	}
+	// Only standalone configurations without a DNS contract need the
+	// process-lifetime guard. A socket alone never qualifies the TUN.
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-exited:
+		return fmt.Errorf("sing-box exited unexpectedly")
+	case <-time.After(2 * time.Second):
+		return nil
+	}
+}

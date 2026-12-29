@@ -53,14 +53,26 @@ func runInteractive(_ *cobra.Command, args []string) error {
 		fmt.Println("Live: interactive selector unavailable")
 		return nil
 	}
-	if up := core.InteractiveUp(member); core.SplitMember(member) && strings.HasPrefix(web, "web-") {
-		fmt.Printf("Live: HY2 aggregate %d/%d Mbps, including web %d/%d Mbps (down/up)\n", core.BandwidthRungMbps(member), up, core.WebDown, core.WebUp)
-	} else if up > 0 && !core.SplitMember(member) && web == core.ProxySelectorTag {
-		fmt.Printf("Live: shared HY2 %d/%d Mbps (down/up)\n", core.BandwidthRungMbps(member), up)
-	} else if web == core.ProxySelectorTag {
-		fmt.Println("Live: sharing the primary path")
-	} else {
-		fmt.Println("Live: selector mismatch")
-	}
+	fmt.Println("Live:", interactiveLive(member, web))
 	return nil
+}
+
+func interactiveLive(member, web string) string {
+	down, up := core.BandwidthRungMbps(member), core.InteractiveUp(member)
+	split := core.SplitMember(member)
+	dedicated := strings.HasPrefix(web, "web-")
+	switch {
+	case split != dedicated || !split && web != core.ProxySelectorTag:
+		return "selector mismatch"
+	case down > 0 && member == core.NativeMember(down, true):
+		return fmt.Sprintf("HY2 aggregate %d Mbps down, including web %d Mbps, native upload", down, core.WebDown)
+	case down > 0 && member == core.NativeMember(down, false):
+		return fmt.Sprintf("shared HY2 %d Mbps down, native upload", down)
+	case split && up > 0:
+		return fmt.Sprintf("HY2 aggregate %d/%d Mbps, including web %d/%d Mbps (down/up)", down, up, core.WebDown, core.WebUp)
+	case up > 0:
+		return fmt.Sprintf("shared HY2 %d/%d Mbps (down/up)", down, up)
+	default:
+		return "sharing the primary path"
+	}
 }

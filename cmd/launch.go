@@ -29,7 +29,7 @@ func pickLaunch(ctx context.Context, s core.BandwidthSchedule, limit int, web bo
 		return p
 	}
 	if s.ReuseLaunch(prev, key, limit, web, warm) && ctx.Err() == nil {
-		p.Down, p.Split, p.Source = prev.Down, prev.Split, "cached"
+		p.Down, p.Split, p.Source, p.Measured = prev.Down, prev.Split, "cached", prev.Measured
 		return p
 	}
 	var last core.LaunchSample
@@ -45,9 +45,9 @@ func pickLaunch(ctx context.Context, s core.BandwidthSchedule, limit int, web bo
 	}
 	p.Down, p.Split = down, split
 	if ok {
-		p.Source = "measured"
+		p.Source, p.Measured = "measured", time.Now()
 		if key != "" {
-			p.Proof = utils.StartupProfile{Key: key, Measured: time.Now(), Down: down, Split: split, Idle: last.Idle, Loaded: last.Loaded, Web: last.Web, Delivery: last.Delivery, Goodput: last.Goodput, WebWins: last.WebWins}
+			p.Proof = utils.StartupProfile{Key: key, Measured: p.Measured, Down: down, Split: split, Idle: last.Idle, Loaded: last.Loaded, Web: last.Web, Delivery: last.Delivery, Goodput: last.Goodput, WebWins: last.WebWins}
 		}
 	}
 	return p
@@ -175,4 +175,55 @@ func (paths startupPaths) prepareLaunch(parent context.Context, srv Server, netw
 	}
 	log.Printf("startup: HY2 %s limit=%d selected=%d Mbps upload=native split=%t", plan.Source, limit, plan.Down, plan.Split)
 	return plan
+}
+
+func restartLaunch(prev *core.Launch, limit int, changed, web bool, oldNetwork, network string, measure func() *core.Launch) *core.Launch {
+	if limit == 0 {
+		return nil
+	}
+	if prev == nil || changed || limit != prev.Limit || oldNetwork != network {
+		return measure()
+	}
+	if network == "" {
+		// No permission to reuse a high rate, and no crash-loop downloads.
+		return &core.Launch{Limit: limit, Down: min(prev.Down, core.DefaultDownMbps), HY2: prev.HY2, Source: "unknown-link"}
+	}
+	if age := time.Since(prev.Measured); !prev.Measured.IsZero() && (age < 0 || age >= core.LaunchLifetime) {
+		return measure()
+	}
+	next := *prev
+	next.Proof = utils.StartupProfile{}
+	next.Source = "restart"
+	next.Split = prev.Split && web
+	return &next
+}
+
+func (p startupPaths) replanEngine(srv Server, cfgPath, network string) func(context.Context, *core.Launch, bool) (*core.Launch, error) {
+	return func(ctx context.Context, prev *core.Launch, changed bool) (*core.Launch, error) {
+		began := time.Now()
+		next := p
+		limit := next.launchLimit(srv.Schedule())
+		current := ""
+		if limit > 0 {
+			current = core.StartupNetworkKey(ctx)
+		}
+		next.launch = restartLaunch(prev, limit, changed, utils.InteractiveEnabled(), network, current, func() *core.Launch {
+			candidate := next
+			if !utils.InteractiveEnabled() {
+				candidate.webTag = ""
+			}
+			return candidate.prepareLaunch(ctx, srv, current, limit)
+		})
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if next.launch != nil {
+			next.launch.Began = began
+		}
+		if err := saveStartupConfig(next, cfgPath, core.PreflightEngine, srv.IP, srv.IPv6); err != nil {
+			return nil, err
+		}
+		network = current
+		return next.launch, nil
+	}
 }

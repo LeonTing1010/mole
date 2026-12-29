@@ -235,3 +235,109 @@ func TestLaunchEligibility(t *testing.T) {
 		}
 	}
 }
+
+// Why: on restart an old cached selector no longer supplies a lucky match
+// for a manual pin. The generated file itself must contain the right leg.
+func TestStartupPinAcrossRestart(t *testing.T) {
+	testStartupHome(t)
+	srv := testDualNode()
+	srv.DownMbps, srv.PeakDownMbps = 150, 600
+	srv.PeakStartHour, srv.PeakEndHour = 0, 0
+	p := startupPaths{hy2: nodeEndpoint{uri: srv.URI()}, reality: nodeEndpoint{uri: srv.StandbyURI()}}
+	target := filepath.Join(utils.MoleDir(), "next.json")
+	if err := utils.WriteLeg(utils.LegHy2); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveStartupConfig(p, target, func(string) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	var cfg config.SingboxConfig
+	data, err := os.ReadFile(target)
+	if err != nil || json.Unmarshal(data, &cfg) != nil {
+		t.Fatal("config")
+	}
+	for _, o := range cfg.Outbounds {
+		if o.Tag == core.ProxySelectorTag && o.Default != srv.Schedule().Member(time.Now()) {
+			t.Fatalf("default %q, want manual HY2 on clock profile", o.Default)
+		}
+	}
+}
+
+// Why: a late measurement cannot supersede a new pin. A crash on the
+// same link also must not turn a one-time benchmark into a restart loop.
+func TestRestartLaunchChoice(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	base := &core.Launch{Limit: 200, Down: 100, HY2: true, Split: true, Source: "measured", Proof: utils.StartupProfile{Key: "old"}}
+	for _, tc := range []struct {
+		name                 string
+		limit                int
+		changed, interactive bool
+		network              string
+		wantCalls            int
+	}{
+		{"same link", 200, false, true, "key", 0}, {"same path web disabled", 200, false, false, "key", 0},
+		{"manual", 0, true, false, "other", 0}, {"new network", 200, false, true, "other", 1},
+		{"new generation", 200, true, true, "key", 1}, {"different limit", 150, false, true, "key", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n := 0
+			p := restartLaunch(base, tc.limit, tc.changed, tc.interactive, "key", tc.network, func() *core.Launch { n++; return &core.Launch{Limit: tc.limit, Source: "new"} })
+			if n != tc.wantCalls || !base.Split {
+				t.Fatal(n, base)
+			}
+			if tc.limit == 0 {
+				if p != nil {
+					t.Fatal("manual override lost")
+				}
+				return
+			}
+			if p == nil || p.Limit != tc.limit || p.Proof.Key != "" {
+				t.Fatal(p)
+			}
+			if n == 0 && (p.Down != 100 || p.Split != tc.interactive || !p.HY2) {
+				t.Fatal(p)
+			}
+		})
+	}
+}
+
+// Why: the CLI must not announce readiness while the first production exit
+// is unverified, even when a state file and daemon PID already exist.
+func TestDaemonReadinessWaitsForPath(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	st := &utils.State{PID: os.Getpid(), PathRechecking: true}
+	if err := utils.WriteState(st); err != nil {
+		t.Fatal(err)
+	}
+	if err := waitForDaemonReady(st.PID, 0); err == nil {
+		t.Fatal("unverified path counted as ready")
+	}
+	st.RecordKeepaliveSuccess(100)
+	if err := utils.WriteState(st); err != nil {
+		t.Fatal(err)
+	}
+	if err := waitForDaemonReady(st.PID, 0); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Why: the same daemon can straddle hours of sleep. An engine crash
+// cannot turn a stale high rate into a new lease or use an unknown gateway.
+func TestRestartLaunchExpires(t *testing.T) {
+	for _, tc := range []struct {
+		key string
+		age time.Duration
+	}{
+		{"", -time.Minute}, {"key", -2 * time.Hour}, {"key", time.Hour},
+	} {
+		p := &core.Launch{Limit: 200, Down: 200, HY2: true, Split: true, Measured: time.Now().Add(tc.age)}
+		n := 0
+		got := restartLaunch(p, 200, false, true, tc.key, tc.key, func() *core.Launch {
+			n++
+			return &core.Launch{Limit: 200, Down: 50, HY2: true}
+		})
+		if got.Down == 200 || got.Split || n > 1 || tc.key == "" && n != 0 {
+			t.Fatalf("invalid lease renewed: %+v calls=%d", got, n)
+		}
+	}
+}

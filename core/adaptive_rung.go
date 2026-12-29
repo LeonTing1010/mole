@@ -17,6 +17,12 @@ type adaptiveRung struct {
 }
 
 func (s *Supervisor) tunedDown(setting utils.CeilingSetting) int {
+	if p := s.launchPlan(setting); p != nil {
+		return p.Down
+	}
+	if prev := s.launch.Load(); prev != nil && s.startupPolicy(setting) {
+		return s.schedule.SafeStart(min(setting.Down, prev.Down))
+	}
 	if r := s.rung.Load(); r != nil && setting.Tune && r.seed == setting.Down && r.link == s.linkGeneration.Load() && s.adaptiveEnabled() {
 		return r.down
 	}
@@ -38,7 +44,7 @@ func beatsRung(trial, base governorSample) bool {
 // Reserve at most one automatic comparison per tick, even on rejection.
 // Transport selection has priority; an emergency fallback is never tuned.
 func (s *Supervisor) adaptiveTick(ctx context.Context, b *backgroundBudget, live string, sample func(context.Context, int) (governorSample, error)) (reserved, changed bool) {
-	if !s.adaptiveEnabled() {
+	if !s.adaptiveEnabled() || s.startupPolicy(utils.ReadCeilingSetting()) {
 		b.transport = adaptiveClock{}
 		return false, false
 	}

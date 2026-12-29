@@ -17,10 +17,10 @@ var legCmd = &cobra.Command{
 
   reality   Hold VLESS+REALITY over TCP/443.
   hy2       Hold the hysteria2 bandwidth ladder over UDP/443.
-  adaptive  Compare downloads on both healthy legs and keep automatic failover.
-            Up to 8 MiB per comparison, hourly and on link or rung changes.
-            With ceiling tune, idle HY2 comparisons use up to 8 MiB more
-            at most every 30 minutes.
+  adaptive  Keep automatic failover. With ceiling tune, qualify the path
+            before startup (up to 16 MiB of bulk data on a cold path).
+            Otherwise, compare healthy legs while idle (up to 8 MiB
+            per comparison, hourly and on link or rung changes).
   auto      Use REALITY as primary with measured fallback and recovery.
 
 Existing connections keep their original transport when the mode changes.
@@ -84,7 +84,7 @@ func runLeg(_ *cobra.Command, args []string) error {
 	}
 
 	if want == utils.LegAdaptive {
-		fmt.Println("Adaptive selection enabled. A compatible supervisor compares both paths when healthy and idle. Older daemons keep their current policy until the next mole up.")
+		fmt.Println("Adaptive selection enabled. Combine with ceiling tune for selection at the next normal start.")
 		return nil
 	}
 	if !running {
@@ -141,9 +141,16 @@ func printLeg(srv *Server) {
 	pin := utils.ReadLegMode()
 	switch pin {
 	case utils.LegAdaptive:
-		fmt.Println("Leg:     adaptive — compare downloads with automatic failover")
-		if st, err := utils.ReadState(); err != nil || !st.AdaptiveLeg {
+		fmt.Println("Leg:     adaptive with automatic failover")
+		st, err := utils.ReadState()
+		if err != nil || st.Server != srv.Name || !utils.IsRunning(st.PID) || !st.AdaptiveLeg {
 			fmt.Println("         Waiting for a compatible dual-transport supervisor to apply the mode.")
+		} else if utils.ReadCeilingSetting().Tune {
+			if st.StartupMember != "" {
+				printLaunch(st)
+			} else {
+				fmt.Println("         Startup selection pending the next normal start. The running daemon keeps its existing policy.")
+			}
 		}
 	case utils.LegReality:
 		fmt.Println("Leg:     reality (pinned) — VLESS+REALITY over TCP/443; fallback to hy2 disarmed")
@@ -178,6 +185,17 @@ func printLeg(srv *Server) {
 	}
 	fmt.Println("         mole leg reality   hold TCP (the primary; disarms the fallback)")
 	fmt.Println("         mole leg hy2       hold UDP (Brutal ladder; bypasses the primary)")
-	fmt.Println("         mole leg adaptive  compare both transports with automatic failover")
+	fmt.Println("         mole leg adaptive  choose a transport with automatic failover")
 	fmt.Println("         mole leg auto      back to automatic")
+}
+
+func printLaunch(st *utils.State) {
+	if st.StartupMember == "" {
+		return
+	}
+	detail := ""
+	if st.StartupElapsedMs > 0 {
+		detail = fmt.Sprintf(", %d ms to verified exit", st.StartupElapsedMs)
+	}
+	fmt.Printf("   Startup: %s (%s%s)\n", st.StartupMember, st.StartupSource, detail)
 }

@@ -2,12 +2,14 @@ package cmd
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
 	"github.com/LeonTing1010/mole/config"
 	"github.com/LeonTing1010/mole/core"
 	"github.com/LeonTing1010/mole/utils"
-	"os"
-	"path/filepath"
-	"testing"
 )
 
 // Why: The switch must work on the installed engine, including its cache,
@@ -131,6 +133,19 @@ func TestFirstFlowLaunchConfig(t *testing.T) {
 				t.Fatalf("unexpected launch: main %s web %s probe %s", by["proxy"].Default, by[core.WebSelector].Default, by[core.Hy2ProbeSelectorTag].Default)
 			}
 			if tune {
+				if _, exists := by[core.StartupTuneSelector]; exists {
+					t.Error("legacy background tuner still exposed")
+				}
+				for _, in := range cfg.Inbounds {
+					if in.ListenPort == core.StartupTunePort {
+						t.Error("unused tuning listener")
+					}
+				}
+				for _, o := range cfg.Outbounds {
+					if core.InteractiveUp(o.Tag) > 0 {
+						t.Fatal("legacy upload competition still present")
+					}
+				}
 				got := by[tc.probe]
 				want := 100
 				if tc.split {
@@ -147,5 +162,22 @@ func TestFirstFlowLaunchConfig(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Why: native upload has no declared Mbps. Reporting "0" or the old
+// proportional upload gives the wrong explanation after a normal start.
+func TestInteractiveLiveNative(t *testing.T) {
+	for _, tc := range []struct{ main, web, want, forbid string }{
+		{core.NativeMember(200, true), "web-current", "web 20 Mbps", "/0"},
+		{core.NativeMember(200, false), core.ProxySelectorTag, "shared HY2", "/26"},
+		{core.NativeMember(200, true), core.ProxySelectorTag, "mismatch", "native"},
+		{"proxy-bw-200-u26", "web-old", "200/26", "native"},
+		{"proxy-bw-200-u26-shared", core.ProxySelectorTag, "shared HY2 200/26", "native"},
+	} {
+		got := interactiveLive(tc.main, tc.web)
+		if !strings.Contains(got, tc.want) || strings.Contains(got, tc.forbid) {
+			t.Fatal(tc, got)
+		}
 	}
 }

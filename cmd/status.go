@@ -153,6 +153,7 @@ func printSupervisorState() {
 	// claim "↓5 Mbps" while the tunnel ran at 30. Lead with the live number, and
 	// name the disagreement instead of hiding it: past the settling window a
 	// standing mismatch means the scheduler has lost the selector.
+	printLaunch(st)
 	if st.BandwidthProfile != "" {
 		tcpProfile := realityPacingStatus(st)
 		live, onStandby := 0, false

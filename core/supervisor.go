@@ -20,7 +20,11 @@ import (
 
 // Supervisor keeps sing-box alive and probes VPS health for status reporting.
 type Supervisor struct {
-	configPath string
+	pacingReady <-chan struct{}
+	rebuilding  atomic.Bool
+	replan      func(context.Context, *Launch, bool) (*Launch, error)
+	launch      atomic.Pointer[Launch]
+	configPath  string
 	// onRulesChanged 重新编译域名 rule-set，返回域名条数。由 cmd 层注入以避开
 	// core→config 的循环依赖（config 已 import core）。nil = 关闭规则热更。
 	onRulesChanged func() (int, error)
@@ -161,7 +165,12 @@ type Supervisor struct {
 
 // SupervisorOpts controls the supervisor's probe cadence. Zero values get sane defaults.
 type SupervisorOpts struct {
-	ClashAddr string
+	// PacingReady closes after the optional TCP rule preflight. An elected
+	// HY2 path can serve immediately without creating a standby mux pool.
+	PacingReady <-chan struct{}
+	Replan      func(context.Context, *Launch, bool) (*Launch, error)
+	Launch      *Launch
+	ClashAddr   string
 	// OnRulesChanged 在 custom-rules.json 变更时重新编译域名 rule-set，返回域名条数。
 	// 由 cmd 层注入（core 不能 import config，会成循环依赖）。nil = 关闭规则热更。
 	OnRulesChanged func() (int, error)
@@ -273,7 +282,9 @@ func NewSupervisor(configPath, serverName string, opts SupervisorOpts) *Supervis
 	if opts.ProbeTimeMs == 0 {
 		opts.ProbeTimeMs = 5000
 	}
-	return &Supervisor{
+	s := &Supervisor{
+		pacingReady:       opts.PacingReady,
+		replan:            opts.Replan,
 		configPath:        configPath,
 		probeAddr:         opts.ProbeAddr,
 		obfsPassword:      opts.ObfsPassword,
@@ -313,6 +324,8 @@ func NewSupervisor(configPath, serverName string, opts SupervisorOpts) *Supervis
 		stopCh:     make(chan struct{}),
 		doneCh:     make(chan struct{}),
 	}
+	s.launch.Store(opts.Launch)
+	return s
 }
 
 // Run blocks, starting sing-box and the probe loop until Stop() is called.
@@ -323,6 +336,11 @@ func (s *Supervisor) Run(ctx context.Context) error {
 		return fmt.Errorf("initial sing-box start: %w", err)
 	}
 	defer Stop()
+	if plan := s.launch.Load(); plan != nil {
+		if err := s.verifyLaunch(ctx, plan, 0); err != nil {
+			return fmt.Errorf("initial path verification: %w", err)
+		}
+	}
 
 	// The scheduler runs whenever the config carries a ladder — not just when a
 	// peak window is configured. Without a peak profile it has no clock work to
@@ -432,6 +450,7 @@ func (s *Supervisor) runLifecycle(ctx context.Context) {
 		case <-s.stopCh:
 			return
 		case <-exit:
+			s.rebuilding.Store(true)
 			s.resetKeepaliveCount()
 			runFor := time.Since(startedAt)
 			if runFor > 30*time.Second {
@@ -449,10 +468,11 @@ func (s *Supervisor) runLifecycle(ctx context.Context) {
 			if backoff > maxBackoff {
 				backoff = maxBackoff
 			}
-			if err := Start(s.configPath); err != nil {
+			if err := s.restartEngine(ctx); err != nil {
 				log.Printf("restart failed: %v", err)
 				continue
 			}
+			s.rebuilding.Store(false)
 			s.afterEngineRestart()
 			log.Printf("sing-box restarted")
 		}
@@ -757,8 +777,10 @@ func (s *Supervisor) runKeepalive(ctx context.Context) {
 	defer t.Stop()
 	var lastFreshDial time.Time
 	for {
-		s.keepaliveOnce()
-		if s.shouldSampleFreshDial(lastFreshDial) {
+		if !s.rebuilding.Load() {
+			s.keepaliveOnce()
+		}
+		if !s.rebuilding.Load() && s.shouldSampleFreshDial(lastFreshDial) {
 			lastFreshDial = time.Now()
 			s.dialOnce()
 		}
@@ -835,10 +857,17 @@ func (s *Supervisor) runLinkWatch(ctx context.Context) {
 		case <-t.C:
 		}
 		now, _ := currentUplink()
-		if now == last {
+		s.stateMu.Lock()
+		gateway := s.state.LinkGateway
+		s.stateMu.Unlock()
+		if !s.needsPathRestart(last, now, gateway) {
 			continue
 		}
-		s.invalidateLocalLink()
+		// A gateway-only switch already retired the old generation in the
+		// link monitor. Do not erase the new gateway a second time here.
+		if now != last {
+			s.invalidateLocalLink()
+		}
 		if now == "" {
 			log.Printf("uplink lost (was %s) — waiting for a local address", last)
 			last = now
@@ -1554,7 +1583,7 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 	server := s.state.Server
 	var startupRung int
 	var startupTick <-chan time.Time
-	if startupSetting.Tune {
+	if startupSetting.Tune && !s.startupPolicy(startupSetting) {
 		startupRung = s.schedule.StartupTuneBaseline(startupSetting.Down, utils.ReadTunedCeiling(server, startupSetting.Down), time.Now())
 		timer := time.NewTimer(startupTuneDelay)
 		defer timer.Stop()
@@ -1571,13 +1600,14 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 		}
 		gov = NewRateGovernor(start, 3, s.schedule.RealityRateCeiling(seed))
 	}
+	pacing := s.pacingReady
 	adaptiveStarted := false
 	apply := func(generation uint64) {
-		if generation != s.probeGeneration.Load() {
+		if s.rebuilding.Load() || generation != s.probeGeneration.Load() {
 			return
 		}
 		enabled := s.adaptiveEnabled()
-		if enabled && !adaptiveStarted && backoff == 0 && s.seedAdaptive(ctx, generation) {
+		if enabled && !adaptiveStarted && backoff == 0 && !s.startupPolicy(utils.ReadCeilingSetting()) && s.seedAdaptive(ctx, generation) {
 			generation++ // resetKeepaliveCountLocked retires exactly one generation
 		}
 		if generation != s.probeGeneration.Load() {
@@ -1674,7 +1704,7 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 		} else if s.realityRateMbps > 0 {
 			tcpRate = s.realityRateMbps
 		}
-		if s.hasReality && tcpRate > 0 && (tcpRate != pushedRate || time.Since(pushedAt) > 10*time.Minute) {
+		if pacing == nil && s.hasReality && tcpRate > 0 && (tcpRate != pushedRate || time.Since(pushedAt) > 10*time.Minute) {
 			pushedRate, pushedAt, unconfirmed, pacingChanged = s.schedulerPushBrutal(tcpRate, pushedRate, pushedAt, unconfirmed)
 		}
 		// Compare against what the selector is *actually* pointing at, not against
@@ -1791,6 +1821,9 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 			return
 		case <-s.stopCh:
 			return
+		case <-pacing:
+			pacing = nil
+			apply(s.probeGeneration.Load())
 		case <-s.schedulerPoke:
 			// The replacement engine starts from its config. Neither the
 			// old selector nor pacing confirmation describes this session.
@@ -1827,9 +1860,15 @@ func (s *Supervisor) runBandwidthScheduler(ctx context.Context) {
 			}
 		case <-t.C:
 			previousHeal := heal
+			s.checkLaunchWeb(ctx)
 			apply(retune())
 			if healLinkGeneration != s.linkGeneration.Load() {
 				heal = previousHeal
+			}
+			// Performance was qualified before TUN. Health backoff and recovery
+			// above remain active, but neither transport starts a bulk contest.
+			if s.rebuilding.Load() || s.startupPolicy(utils.ReadCeilingSetting()) || pacing != nil {
+				continue
 			}
 			if backoff == 0 {
 				reserved, changed := s.adaptiveTick(ctx, &budget, applied, sampleTransport)

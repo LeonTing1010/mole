@@ -12,6 +12,13 @@ import (
 // health gate must start from the same budget, even with a warm cache.
 func (cfg *SingboxConfig) SetInitialRoute(mode string, limit int, web string, plan *core.Launch) error {
 	target := core.BandwidthRungTag(limit)
+	if plan == nil && mode == utils.LegHy2 {
+		for _, o := range cfg.Outbounds {
+			if o.Tag == core.Hy2ProbeSelectorTag && !slices.Contains(o.Outbounds, target) {
+				target = o.Default
+			}
+		}
+	}
 	if plan != nil {
 		if plan.Down <= 0 || plan.Down > limit || plan.Limit != limit || mode != utils.LegAdaptive || plan.Split && (!plan.HY2 || web == "" || plan.Down < 4*core.WebDown) {
 			return fmt.Errorf("invalid startup path")
@@ -19,9 +26,6 @@ func (cfg *SingboxConfig) SetInitialRoute(mode string, limit int, web string, pl
 		var extra []OutboundConfig
 		for i := range cfg.Outbounds {
 			o := &cfg.Outbounds[i]
-			if o.Tag == web && web != "" {
-				o.UpMbps = 0
-			}
 			if o.Type != "hysteria2" || o.DownMbps > plan.Down || o.Tag != core.BandwidthRungTag(o.DownMbps) {
 				continue
 			}
@@ -34,6 +38,16 @@ func (cfg *SingboxConfig) SetInitialRoute(mode string, limit int, web string, pl
 				native.DownMbps -= core.WebDown
 				extra = append(extra, native)
 			}
+		}
+		if len(extra) == 0 {
+			return fmt.Errorf("no eligible startup members")
+		}
+		// Limit the active session to the native recovery ladder. Do not
+		// expose a separate mutable tuning listener or legacy upload profiles.
+		if web != "" {
+			lane := extra[0]
+			lane.Tag, lane.DownMbps = web, core.WebDown
+			cfg.enableWebRoute(lane)
 		}
 		cfg.Outbounds = append(cfg.Outbounds, extra...)
 		for i := range cfg.Outbounds {

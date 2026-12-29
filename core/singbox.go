@@ -102,16 +102,10 @@ func Start(configPath string) error {
 		processMutex.Unlock()
 	}(cmd, currentExitCh, logFile)
 
-	// Early-exit guard: fail fast if config is invalid.
-	select {
-	case <-currentExitCh:
-		return fmt.Errorf("sing-box exited unexpectedly (see %s)", utils.LogPath())
-	case <-time.After(2 * time.Second):
-	}
 	addr, err := engineDNSAddress(configPath)
-	if err == nil && addr != "" {
+	if err == nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-		err = waitDNSReady(ctx, addr, []string{"www.baidu.com", "example.com"}, currentExitCh)
+		err = waitEngineReady(ctx, addr, currentExitCh)
 		cancel()
 	}
 	if err != nil {
