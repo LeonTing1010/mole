@@ -16,6 +16,7 @@ type LaunchSample struct {
 	Idle, Loaded, Web time.Duration
 	Delivery, Goodput float64
 	WebWins           bool
+	retryLimit        int // small probes can only narrow the next trial
 }
 
 func (s BandwidthSchedule) atMost(bound int) int {
@@ -42,7 +43,7 @@ func (m LaunchSample) responsive(wait time.Duration) bool {
 func CalibrateLaunch(s BandwidthSchedule, limit int, interactive bool, trial func(int, bool) LaunchSample) (int, bool, bool) {
 	safe := s.SafeStart(limit)
 	x := trial(limit, false)
-	if x.Delivery <= 0 || x.Idle <= 0 {
+	if x.Idle <= 0 || (x.Delivery <= 0 && x.retryLimit <= 0) {
 		return safe, false, false
 	}
 	adequate := x.Delivery >= .85*float64(limit)
@@ -50,6 +51,9 @@ func CalibrateLaunch(s BandwidthSchedule, limit int, interactive bool, trial fun
 		return limit, false, true
 	}
 	lower := s.atMost(min(limit-1, int(.9*x.Delivery)))
+	if x.Delivery <= 0 {
+		lower = s.atMost(min(limit-1, safe, x.retryLimit))
+	}
 	if interactive && limit >= 4*WebDown && adequate && x.WebWins && x.responsive(x.Web) {
 		y := trial(limit, true)
 		if y.WebWins && y.responsive(y.Web) && y.Delivery >= .85*float64(limit-WebDown) {
@@ -67,6 +71,23 @@ func CalibrateLaunch(s BandwidthSchedule, limit int, interactive bool, trial fun
 	return safe, false, false
 }
 
+// An oversized Brutal burst can hide even a usable 10 Mbps link behind
+// losses and ordered stream stalls. Replace the initial handshake request
+// with a small delivery check charged against the same byte budget. A slow
+// result needs confirmation on a warm connection before skipping the burst.
+const launchPilotBytes = 64 << 10
+
+func launchPilot(ctx context.Context, c *http.Client, url string) float64 {
+	var first time.Time
+	trace := &httptrace.ClientTrace{GotFirstResponseByte: func() { first = time.Now() }}
+	_, err := bulkConcurrent(httptrace.WithClientTrace(ctx, trace), c, url, 1, launchPilotBytes)
+	elapsed := time.Since(first)
+	if err != nil || ctx.Err() != nil || first.IsZero() || elapsed <= 0 {
+		return 0
+	}
+	return float64(launchPilotBytes*8) / 1e6 / elapsed.Seconds()
+}
+
 // MeasureLaunch uses fixed, authenticated node forwarders only. Keep the
 // total at 8 MiB or half a second of the declaration, whichever is smaller.
 // All timed requests use fresh local TCP connections on warm QUIC sessions.
@@ -74,7 +95,33 @@ func MeasureLaunch(ctx context.Context, url, web string, rate int) LaunchSample 
 	c := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}, Timeout: 4 * time.Second}
 	defer c.CloseIdleConnections()
 	var m LaunchSample
-	if rate <= 0 || loadedKeeperLatency(ctx, c, url) == 0 {
+	if rate <= 0 {
+		return m
+	}
+	size := min(min(rate, 135)*62500/4, 2<<20)
+	if rate >= DefaultDownMbps {
+		// Below ~32 Mbps an 8 MiB load would occupy more than two
+		// seconds. At lower declarations scale the threshold down too.
+		floor := min(32.0, .75*float64(rate))
+		estimate := launchPilot(ctx, c, url)
+		size -= launchPilotBytes / 4
+		if estimate <= 0 {
+			return m
+		}
+		if estimate < floor {
+			warm := launchPilot(ctx, c, url)
+			size -= launchPilotBytes / 4
+			if warm <= 0 {
+				return m
+			}
+			estimate = max(estimate, warm)
+			if estimate < floor {
+				m.Idle = loadedKeeperLatency(ctx, c, url)
+				m.retryLimit = max(1, int(.9*estimate))
+				return m
+			}
+		}
+	} else if loadedKeeperLatency(ctx, c, url) == 0 {
 		return m
 	}
 	if web != "" && loadedKeeperLatency(ctx, c, web) == 0 {
@@ -84,8 +131,6 @@ func MeasureLaunch(ctx context.Context, url, web string, rate int) LaunchSample 
 	if m.Idle <= 0 || ctx.Err() != nil {
 		return m
 	}
-	size := min(rate, 135) * 62500 / 4
-	size = min(size, 2<<20)
 	first := make(chan struct{})
 	var start time.Time
 	var once sync.Once
