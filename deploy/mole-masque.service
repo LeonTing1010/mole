@@ -1,0 +1,33 @@
+[Unit]
+Description=Mole CONNECT-IP gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+DynamicUser=yes
+LoadCredential=server.json:/etc/mole-masque/server.json
+ExecStartPre=/usr/local/lib/mole-masque/sing-box check -c %d/server.json
+ExecStart=/usr/bin/python3 -IB /usr/local/lib/mole-masque/masque.py serve /usr/local/lib/mole-masque/sing-box %d/server.json
+Restart=on-failure
+RestartSec=3
+KillMode=control-group
+UMask=0077
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectControlGroups=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+LockPersonality=yes
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

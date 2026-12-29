@@ -35,6 +35,16 @@ func checkEngineConfig(engine, path string) error {
 	if err := checkEngineVersion(ctx, engine); err != nil {
 		return err
 	}
+	return runConfigCheck(ctx, engine, path)
+}
+
+func checkQualifiedConfig(engine, path string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	return runConfigCheck(ctx, engine, path)
+}
+
+func runConfigCheck(ctx context.Context, engine, path string) error {
 	cmd := exec.CommandContext(ctx, engine, "check", "-c", path)
 	cmd.Env = engineEnv()
 	// Bound the diagnostic returned to the foreground or daemon log.

@@ -27,7 +27,9 @@ var (
 
 // Start launches sing-box with the given configuration.
 // It checks process survival and, for full configs, real direct and FakeIP DNS answers.
-func Start(configPath string) error {
+func Start(configPath string) error { return startEngine(configPath, false) }
+
+func startEngine(configPath string, masque bool) error {
 	processMutex.Lock()
 
 	if currentProcess != nil {
@@ -35,18 +37,22 @@ func Start(configPath string) error {
 		return fmt.Errorf("VPN is already running")
 	}
 
-	singboxPath, err := findSingbox()
+	resolve, check, prepare := findSingbox, checkEngineConfig, recoverFakeIPCache
+	if masque {
+		resolve, check, prepare = QualifiedMasqueEngine, checkQualifiedConfig, func(string) error { return resetMasqueSelectors() }
+	}
+	singboxPath, err := resolve()
 	if err != nil {
 		processMutex.Unlock()
 		return err
 	}
 
-	if err := checkEngineConfig(singboxPath, configPath); err != nil {
+	if err := check(singboxPath, configPath); err != nil {
 		processMutex.Unlock()
 		return err
 	}
 
-	if err := recoverFakeIPCache(configPath); err != nil {
+	if err := prepare(configPath); err != nil {
 		processMutex.Unlock()
 		return fmt.Errorf("preserve FakeIP cache before engine restart: %w", err)
 	}

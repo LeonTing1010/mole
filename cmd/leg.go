@@ -95,6 +95,9 @@ func runLeg(_ *cobra.Command, args []string) error {
 		}
 		return nil
 	}
+	if err := retireMasque(); err != nil {
+		return err
+	}
 	clash := core.NewClashClient("127.0.0.1:9090")
 
 	// Clearing the pin deliberately does NOT select anything. The right leg
@@ -190,6 +193,9 @@ func printLeg(srv *Server) {
 }
 
 func printLaunch(st *utils.State) {
+	if st.MasqueStatus != "" {
+		fmt.Printf("   CONNECT-IP %s\n", st.MasqueStatus)
+	}
 	if st.StartupMember == "" {
 		return
 	}

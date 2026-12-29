@@ -248,8 +248,8 @@ func buildPFRules(vpsIPs []string) string {
 		fmt.Fprintf(&b, "pass out quick on %s inet to <mole_cn4>\n", ifc)
 		fmt.Fprintf(&b, "pass out quick on %s inet6 to { fe80::/10, ff02::/16 }\n", ifc)
 		fmt.Fprintf(&b, "block out quick on %s inet all\n", ifc)
-		// IPv6 is refused, not dropped. The tunnel and every DNS answer are
-		// IPv4-only, but apps with their own resolver still dial IPv6 — WeChat's
+		// Refuse physical IPv6 here, including with the dual-stack TUN.
+		// Apps with their own resolver may still dial IPv6 — WeChat's
 		// HTTPDNS hands out Tencent v6 CDN addresses — and a silent drop leaves
 		// each of those in SYN_SENT until it times out before the app falls back
 		// to v4. Measured 2026-09-15: 203/203 WeChat v6 connects hung while

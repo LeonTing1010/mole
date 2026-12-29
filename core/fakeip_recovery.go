@@ -120,6 +120,10 @@ func recoverFakeIPCache(configPath string) error {
 	if len(groups) == 0 {
 		return nil
 	}
+	return deleteSelections(db, groups)
+}
+
+func deleteSelections(db *bolt.DB, groups []string) error {
 	return db.Update(func(tx *bolt.Tx) error {
 		selected := tx.Bucket([]byte("selected"))
 		if selected == nil {

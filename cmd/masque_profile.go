@@ -1,0 +1,197 @@
+package cmd
+
+import (
+	"bytes"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"regexp"
+	"time"
+
+	"github.com/LeonTing1010/mole/config"
+	"github.com/LeonTing1010/mole/core"
+	"github.com/LeonTing1010/mole/utils"
+)
+
+type masqueProfile struct {
+	DeployID    string                   `json:"deploy_id"`
+	InstanceID  string                   `json:"instance_id"`
+	IPv6        string                   `json:"ipv6"`
+	Credentials config.MasqueCredentials `json:"credentials"`
+	dir         string
+}
+
+var validMasqueID = regexp.MustCompile("^[a-f0-9]{32}$")
+var validMasquePassword = regexp.MustCompile("^[-a-zA-Z0-9_]{43}$")
+
+func masqueDir(s Server) (string, error) {
+	if !validMasqueID.MatchString(s.DeployID) {
+		return "", errors.New("invalid CONNECT-IP deployment")
+	}
+	return filepath.Join(utils.MoleDir(), "deployments", s.DeployID), nil
+}
+
+func newMasqueProfile(s Server, c config.MasqueCredentials) (*masqueProfile, error) {
+	dir, err := masqueDir(s)
+	if err != nil {
+		return nil, err
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "receipt.json"))
+	var rec deploymentRecord
+	if err != nil || json.Unmarshal(b, &rec) != nil || rec.Stage != "ready" || rec.ID != s.DeployID || s.InstanceID == "" || s.InstanceID != rec.InstanceID || s.Verification == nil || s.Verification.Status != "ready" {
+		return nil, errors.New("CONNECT-IP requires a verified deployment")
+	}
+	v4, _ := netip.ParseAddr(s.IP)
+	v6, _ := netip.ParseAddr(s.IPv6)
+	if c.Server != s.IP || !v4.Is4() || !v4.IsGlobalUnicast() || v4.IsPrivate() || !v6.Is6() || v6.Is4In6() || !v6.IsGlobalUnicast() || v6.IsPrivate() || v6.Zone() != "" || !validMasquePassword.MatchString(c.Password) {
+		return nil, errors.New("invalid CONNECT-IP node or credentials")
+	}
+	raw := bytes.TrimSpace([]byte(c.Certificate))
+	block, rest := pem.Decode(raw)
+	if block == nil || block.Type != "CERTIFICATE" || len(rest) > 0 || !bytes.Equal(raw, bytes.TrimSpace(pem.EncodeToMemory(block))) || len(block.Headers) > 0 {
+		return nil, errors.New("invalid CONNECT-IP certificate")
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	now := time.Now()
+	if err != nil || cert.IsCA || cert.VerifyHostname(config.MasqueServerName) != nil || now.Before(cert.NotBefore) || !now.Before(cert.NotAfter) {
+		return nil, errors.New("invalid or expired CONNECT-IP certificate")
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(cert)
+	if _, err = cert.Verify(x509.VerifyOptions{Roots: roots, DNSName: config.MasqueServerName}); err != nil {
+		return nil, errors.New("unusable CONNECT-IP certificate")
+	}
+	return &masqueProfile{DeployID: s.DeployID, InstanceID: s.InstanceID, IPv6: v6.String(), Credentials: c, dir: dir}, nil
+}
+
+func readMasqueProfile(s Server) (*masqueProfile, error) {
+	dir, err := masqueDir(s)
+	if err != nil {
+		return nil, err
+	}
+	path := filepath.Join(dir, "masque.json")
+	st, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !st.Mode().IsRegular() || st.Mode().Perm()&0077 != 0 || st.Size() > 16384 {
+		return nil, errors.New("insecure CONNECT-IP registration")
+	}
+	var saved masqueProfile
+	b, err := os.ReadFile(path)
+	if err != nil || json.Unmarshal(b, &saved) != nil {
+		return nil, errors.New("cannot read CONNECT-IP registration")
+	}
+	p, err := newMasqueProfile(s, saved.Credentials)
+	if err != nil {
+		return nil, err
+	}
+	if saved.DeployID != p.DeployID || saved.InstanceID != p.InstanceID || saved.IPv6 != p.IPv6 {
+		return nil, errors.New("CONNECT-IP registration has changed")
+	}
+	return p, nil
+}
+
+func (p *masqueProfile) path() string { return filepath.Join(p.dir, "masque.json") }
+
+func (p *masqueProfile) save() error {
+	b, err := json.Marshal(p)
+	if err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(p.dir, ".masque-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if _, err = f.Write(b); err == nil {
+		err = f.Sync()
+	}
+	if e := f.Close(); err == nil {
+		err = e
+	}
+	if err != nil {
+		return err
+	}
+	// No overwrite, even if another enrollment won the race.
+	return os.Link(f.Name(), p.path())
+}
+
+func (p *masqueProfile) marker() string { return filepath.Join(p.dir, "masque.enabled") }
+
+func (p *masqueProfile) enabled() bool {
+	if p == nil {
+		return false
+	}
+	st, err := os.Lstat(p.marker())
+	return err == nil && st.Mode().IsRegular() && st.Mode().Perm()&0077 == 0 && st.Size() == 0
+}
+
+func (p *masqueProfile) enable() error {
+	if p.enabled() {
+		return nil
+	}
+	f, err := os.OpenFile(p.marker(), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	return f.Close()
+}
+func (p *masqueProfile) disable() error {
+	err := os.Remove(p.marker())
+	if os.IsNotExist(err) {
+		return nil
+	}
+	return err
+}
+func (p *masqueProfile) plan() *core.MasquePlan {
+	if p == nil {
+		return nil
+	}
+	return &core.MasquePlan{IPv4: netip.MustParseAddr(p.Credentials.Server), IPv6: netip.MustParseAddr(p.IPv6), Enabled: p.enabled}
+}
+
+func (p *startupPaths) loadMasque(s Server) {
+	dir, err := masqueDir(s)
+	if err != nil || p.hy2.uri == "" || p.reality.uri == "" || utils.ReadLegMode() != utils.LegAdaptive || len(s.Schedule().Rungs()) < 2 || !(&masqueProfile{dir: dir}).enabled() {
+		return
+	}
+	candidate, err := readMasqueProfile(s)
+	if err == nil {
+		_, err = core.QualifiedMasqueEngine()
+	}
+	if err != nil {
+		fmt.Println("CONNECT-IP registration or engine unavailable. Keeping the standard transports.")
+		return
+	}
+	p.masque = candidate
+}
+
+// The alternate engine's measurement and split must never be published
+// against the stable engine. Keep only the primary leg and a safe rate.
+func (p startupPaths) standardRecovery(srv Server, path string) (startupPaths, error) {
+	p.masque = nil
+	if prev := p.launch; prev != nil {
+		p.launch = &core.Launch{Source: "standard-recovery", Began: prev.Began, Limit: prev.Limit, Down: srv.Schedule().SafeStart(prev.Limit), HY2: prev.HY2}
+	}
+	return p, saveStartupConfig(p, path, core.PreflightEngine, srv.IP, srv.IPv6)
+}
+
+func (p startupPaths) masquePlan(srv Server, path, network string) *core.MasquePlan {
+	plan := p.masque.plan()
+	if plan != nil {
+		plan.Recovery = func() (*core.Launch, core.ReplanFunc, error) {
+			standard, err := p.standardRecovery(srv, path)
+			if err != nil {
+				return nil, nil, err
+			}
+			return standard.launch, standard.replanEngine(srv, path, network), nil
+		}
+	}
+	return plan
+}

@@ -238,6 +238,12 @@ func saveStartupConfig(paths startupPaths, path string, check func(string) error
 	if err := cfg.SetInitialRoute(mode, setting.Down, paths.webTag, paths.launch); err != nil {
 		return err
 	}
+	if paths.masque != nil {
+		if err := cfg.EnableMasque(paths.masque.Credentials); err != nil {
+			return err
+		}
+		check = core.PreflightMasque
+	}
 	if err := config.Validate(cfg); err != nil {
 		return fmt.Errorf("config validation failed: %w", err)
 	}
@@ -286,6 +292,7 @@ func serveTunnel(setup context.Context, began time.Time) error {
 	if err != nil {
 		return err
 	}
+	paths.loadMasque(*srv)
 	paths.webTag = paths.interactiveTag(srv.Schedule())
 	// Calibrate with the same socket limits the production engine will use.
 	// Raise UDP socket buffers so hy2/QUIC can saturate the link on macOS, and
@@ -330,7 +337,14 @@ func serveTunnel(setup context.Context, began time.Time) error {
 	}
 	cfgPath := utils.SingboxConfigPath()
 	if err := saveStartupConfig(paths, cfgPath, core.PreflightEngine, srv.IP, srv.IPv6); err != nil {
-		return err
+		if paths.masque == nil || setup.Err() != nil {
+			return err
+		}
+		log.Print("CONNECT-IP preflight failed, checking standard engine")
+		paths, err = paths.standardRecovery(*srv, cfgPath)
+		if err != nil {
+			return err
+		}
 	}
 	if err := setup.Err(); err != nil {
 		return err
@@ -386,6 +400,7 @@ func serveTunnel(setup context.Context, began time.Time) error {
 	// default and matches how users expect a long-term credential to work.
 
 	sup := core.NewSupervisor(cfgPath, srv.Name, core.SupervisorOpts{
+		Masque:      paths.masquePlan(*srv, cfgPath, network),
 		Launch:      paths.launch,
 		PacingReady: pacing,
 		Replan:      paths.replanEngine(*srv, cfgPath, network),

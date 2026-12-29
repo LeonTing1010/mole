@@ -2,12 +2,13 @@ package config
 
 // SingboxConfig is the JSON layout sing-box consumes.
 type SingboxConfig struct {
-	Log          LogConfig           `json:"log"`
-	DNS          DNSConfig           `json:"dns"`
-	Inbounds     []InboundConfig     `json:"inbounds"`
-	Outbounds    []OutboundConfig    `json:"outbounds"`
-	Route        RouteConfig         `json:"route"`
-	Experimental *ExperimentalConfig `json:"experimental,omitempty"`
+	Endpoints    []MasqueEndpointOptions `json:"endpoints,omitempty"`
+	Log          LogConfig               `json:"log"`
+	DNS          DNSConfig               `json:"dns"`
+	Inbounds     []InboundConfig         `json:"inbounds"`
+	Outbounds    []OutboundConfig        `json:"outbounds"`
+	Route        RouteConfig             `json:"route"`
+	Experimental *ExperimentalConfig     `json:"experimental,omitempty"`
 }
 
 // ExperimentalConfig exposes the Clash-compatible API so mole can
@@ -35,6 +36,7 @@ type LogConfig struct {
 }
 
 type DNSConfig struct {
+	ReverseMapping   bool        `json:"reverse_mapping,omitempty"`
 	Servers          []DNSServer `json:"servers"`
 	Rules            []DNSRule   `json:"rules,omitempty"`
 	Final            string      `json:"final,omitempty"`
@@ -61,6 +63,7 @@ type DNSRule struct {
 }
 
 type InboundConfig struct {
+	Network     string   `json:"network,omitempty"`
 	Type        string   `json:"type"`
 	Tag         string   `json:"tag"`
 	Address     []string `json:"address,omitempty"`
@@ -210,6 +213,8 @@ type DefaultDomainResolver struct {
 }
 
 type RouteRule struct {
+	IPVersion       int         `json:"ip_version,omitempty"`
+	Server          string      `json:"server,omitempty"`
 	Type            string      `json:"type,omitempty"`
 	Mode            string      `json:"mode,omitempty"`
 	Rules           []RouteRule `json:"rules,omitempty"`

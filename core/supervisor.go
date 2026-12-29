@@ -18,11 +18,17 @@ import (
 	"github.com/LeonTing1010/mole/utils"
 )
 
+// ReplanFunc builds and verifies defaults for the next engine process.
+type ReplanFunc func(context.Context, *Launch, bool) (*Launch, error)
+
 // Supervisor keeps sing-box alive and probes VPS health for status reporting.
 type Supervisor struct {
+	masque      *MasquePlan
+	masqueMu    sync.Mutex
+	masqueLink  atomic.Uint64
 	pacingReady <-chan struct{}
 	rebuilding  atomic.Bool
-	replan      func(context.Context, *Launch, bool) (*Launch, error)
+	replan      ReplanFunc
 	launch      atomic.Pointer[Launch]
 	pending     *Launch // lifecycle worker only, until the replacement passes its gate
 	configPath  string
@@ -166,10 +172,11 @@ type Supervisor struct {
 
 // SupervisorOpts controls the supervisor's probe cadence. Zero values get sane defaults.
 type SupervisorOpts struct {
+	Masque *MasquePlan
 	// PacingReady closes after the optional TCP rule preflight. An elected
 	// HY2 path can serve immediately without creating a standby mux pool.
 	PacingReady <-chan struct{}
-	Replan      func(context.Context, *Launch, bool) (*Launch, error)
+	Replan      ReplanFunc
 	Launch      *Launch
 	ClashAddr   string
 	// OnRulesChanged 在 custom-rules.json 变更时重新编译域名 rule-set，返回域名条数。
@@ -284,6 +291,7 @@ func NewSupervisor(configPath, serverName string, opts SupervisorOpts) *Supervis
 		opts.ProbeTimeMs = 5000
 	}
 	s := &Supervisor{
+		masque:            opts.Masque,
 		pacingReady:       opts.PacingReady,
 		replan:            opts.Replan,
 		configPath:        configPath,
@@ -333,14 +341,12 @@ func NewSupervisor(configPath, serverName string, opts SupervisorOpts) *Supervis
 // Returns once all workers have exited.
 func (s *Supervisor) Run(ctx context.Context) error {
 	defer close(s.doneCh)
-	if err := Start(s.configPath); err != nil {
+	if err := s.startFirstEngine(ctx, startEngine); err != nil {
 		return fmt.Errorf("initial sing-box start: %w", err)
 	}
 	defer Stop()
-	if plan := s.launch.Load(); plan != nil {
-		if err := s.verifyLaunch(ctx, plan, 0); err != nil {
-			return fmt.Errorf("initial path verification: %w", err)
-		}
+	if err := s.verifyPaths(ctx, s.launch.Load(), 0); err != nil {
+		return fmt.Errorf("initial path verification: %w", err)
 	}
 
 	// The scheduler runs whenever the config carries a ladder — not just when a
@@ -403,6 +409,9 @@ func (s *Supervisor) runWorkers(parent context.Context, sleepOn bool) {
 		})
 	}
 	start("singbox-lifecycle", s.runLifecycle)
+	if s.masque != nil {
+		start("masque-health", s.runMasqueHealth)
+	}
 	start("rules-watch", s.watchRules)
 	start("health-probe", s.runProbe)
 	start("keepalive", s.runKeepalive)

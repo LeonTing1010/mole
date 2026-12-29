@@ -131,7 +131,7 @@ func startProtocolProbe(parent context.Context, srv Server, bin string, targets 
 		}
 	}()
 	var inbounds, outbounds, rules []any
-	var listeners []net.Listener
+	var listeners []io.Closer
 	defer func() {
 		for _, l := range listeners {
 			l.Close()
@@ -180,13 +180,23 @@ func startProtocolProbe(parent context.Context, srv Server, bin string, targets 
 	if err != nil {
 		return nil, err
 	}
+	if err = p.start(ctx, bin, data, listeners); err != nil {
+		return nil, err
+	}
+	ok = true
+	return p, nil
+}
+
+func (p *protocolProbe) start(ctx context.Context, bin string, data []byte, listeners []io.Closer) error {
+	dir := p.dir
+	var err error
 	path := filepath.Join(dir, "config.json")
 	if err = os.WriteFile(path, data, 0600); err != nil {
-		return nil, err
+		return err
 	}
 	p.log, err = os.OpenFile(filepath.Join(dir, "engine.log"), os.O_CREATE|os.O_WRONLY, 0600)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	p.cmd = exec.CommandContext(ctx, bin, "run", "-c", path)
 	startup := &verificationStartup{ready: make(chan struct{})}
@@ -197,7 +207,7 @@ func startProtocolProbe(parent context.Context, srv Server, bin string, targets 
 	}
 	if err = p.cmd.Start(); err != nil {
 		p.cmd = nil
-		return nil, err
+		return err
 	}
 	go func(cmd *exec.Cmd) { p.done <- cmd.Wait() }(p.cmd)
 	// The startup message confirms the local listeners are ready. Protocol
@@ -206,26 +216,25 @@ func startProtocolProbe(parent context.Context, srv Server, bin string, targets 
 	defer startTimer.Stop()
 	select {
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return ctx.Err()
 	case err := <-p.done:
 		p.cmd = nil
 		log, readErr := os.Open(filepath.Join(dir, "engine.log"))
 		if readErr != nil {
-			return nil, fmt.Errorf("verification engine exited before probing: %v", err)
+			return fmt.Errorf("verification engine exited before probing: %v", err)
 		}
 		defer log.Close()
 		data, _ := io.ReadAll(io.LimitReader(log, 4096))
 		detail := strings.TrimSpace(string(data))
 		if strings.Contains(detail, syscall.EADDRINUSE.Error()) {
-			return nil, fmt.Errorf("verification listener: %w", syscall.EADDRINUSE)
+			return fmt.Errorf("verification listener: %w", syscall.EADDRINUSE)
 		}
-		return nil, fmt.Errorf("verification engine exited before probing (%v): %s", err, detail)
+		return fmt.Errorf("verification engine exited before probing (%v): %s", err, detail)
 	case <-startTimer.C:
-		return nil, fmt.Errorf("verification engine did not start within 5s")
+		return fmt.Errorf("verification engine did not start within 5s")
 	case <-startup.ready:
 	}
-	ok = true
-	return p, nil
+	return nil
 }
 
 func (p *protocolProbe) Close() {

@@ -140,6 +140,15 @@ Adaptive mode needs both transports and an HY2 bandwidth ladder. Combine it
 with `mole ceiling tune` for startup selection. The two modes have different
 traffic budgets.
 
+### Optional dual-stack CONNECT-IP
+
+[CONNECT-IP setup and rollback](docs/masque.md) adds an authenticated
+HTTP/3 gateway on UDP/8443 to one verified deployment. An adaptive start
+checks both public exits and the UDP packet size before routing eligible
+traffic. Ordinary web TCP keeps the existing primary or interactive path.
+The opt-in uses a separately pinned beta engine and preserves the stable
+installation.
+
 ### Select the path before first use
 
 Run `mole leg adaptive` and `mole ceiling tune` before a normal start.
@@ -367,6 +376,7 @@ mole down        [--destroy]                                      # tear down; o
 mole status                                                       # server, leg, rung, health, exit IP
 mole ceiling     [mbps|auto|tune]                                      # show or pin bandwidth rung
 mole leg         [auto|adaptive|reality|hy2]                               # show or pin leg mode
+mole masque      [status|check|enroll|on|off]                     # optional per-node CONNECT-IP
 mole reload                                                       # reload custom-rules.json + hotrule-sets
 
 mole server deploy    [--name X --region Y --plan Z --no-reality --no-hy2]

@@ -242,15 +242,14 @@ func (s *Supervisor) restartEngine(ctx context.Context) error {
 	if link != s.linkGeneration.Load() {
 		return errObsoleteLegDecision
 	}
-	if err := Start(s.configPath); err != nil {
+	if err := startEngine(s.configPath, s.masque != nil); err != nil {
 		return err
 	}
-	if p != nil {
-		if err := s.verifyLaunch(ctx, p, link); err != nil {
-			_ = Stop()
-			return err
-		}
-	} else {
+	if err := s.verifyPaths(ctx, p, link); err != nil {
+		_ = Stop()
+		return err
+	}
+	if p == nil {
 		s.launch.Store(nil)
 		s.stateMu.Lock()
 		s.state.StartupMember, s.state.StartupSource, s.state.StartupElapsedMs = "", "", 0
@@ -302,5 +301,7 @@ func (s *Supervisor) needsPathRestart(last, now, gateway string) bool {
 		return true
 	}
 	p := s.launch.Load()
-	return now != "" && gateway != "" && p != nil && p.link != s.linkGeneration.Load() && !s.rebuilding.Load()
+	generation := s.linkGeneration.Load()
+	stale := (p != nil && p.link != generation) || (s.masque != nil && s.masqueLink.Load() != generation)
+	return now != "" && gateway != "" && stale && !s.rebuilding.Load()
 }

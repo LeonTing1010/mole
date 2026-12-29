@@ -19,7 +19,11 @@ func (p startupPaths) launchKey(instance, network string, limit int) string {
 	}
 	// URIs already include the concrete address family, credentials, pin
 	// and schedule. Never log the input or persist network identifiers.
-	data, _ := json.Marshal([]any{"native-up-v1", instance, network, p.hy2.uri, p.reality.uri, limit, p.webTag != ""})
+	keyVersion := "native-up-v1"
+	if p.masque != nil {
+		keyVersion += "/" + core.MasqueRelease
+	}
+	data, _ := json.Marshal([]any{keyVersion, instance, network, p.hy2.uri, p.reality.uri, limit, p.webTag != ""})
 	return fmt.Sprintf("%x", sha256.Sum256(data))
 }
 
@@ -80,7 +84,12 @@ func newLaunchProbe(ctx context.Context, srv Server, paths startupPaths, limit i
 		add(core.NativeMember(limit, true), limit-core.WebDown, false)
 		add(paths.webTag, core.WebDown, false)
 	}
-	bin, err := core.QualifiedEngine(ctx)
+	var bin string
+	if paths.masque != nil {
+		bin, err = core.QualifiedMasqueEngine()
+	} else {
+		bin, err = core.QualifiedEngine(ctx)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -201,7 +210,7 @@ func restartLaunch(prev *core.Launch, limit int, changed, web bool, oldNetwork, 
 	return &next
 }
 
-func (p startupPaths) replanEngine(srv Server, cfgPath, network string) func(context.Context, *core.Launch, bool) (*core.Launch, error) {
+func (p startupPaths) replanEngine(srv Server, cfgPath, network string) core.ReplanFunc {
 	return func(ctx context.Context, prev *core.Launch, changed bool) (*core.Launch, error) {
 		began := time.Now()
 		next := p
