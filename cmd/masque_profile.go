@@ -124,24 +124,67 @@ func (p *masqueProfile) save() error {
 
 func (p *masqueProfile) marker() string { return filepath.Join(p.dir, "masque.enabled") }
 
-func (p *masqueProfile) enabled() bool {
-	if p == nil {
-		return false
-	}
-	st, err := os.Lstat(p.marker())
+// The previous daemon checks the original empty opt-in on every health
+// tick. Store next-start policy separately so a change cannot retire
+// its live selector. Disabling suspends both modes without losing policy.
+func (p *masqueProfile) primaryMarker() string { return filepath.Join(p.dir, "masque.primary") }
+
+func privateMarker(path string) bool {
+	st, err := os.Lstat(path)
 	return err == nil && st.Mode().IsRegular() && st.Mode().Perm()&0077 == 0 && st.Size() == 0
 }
 
-func (p *masqueProfile) enable() error {
-	if p.enabled() {
+func createMarker(path string) error {
+	if privateMarker(path) {
 		return nil
 	}
-	f, err := os.OpenFile(p.marker(), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return err
 	}
 	return f.Close()
 }
+
+func (p *masqueProfile) enabled() bool { return p != nil && privateMarker(p.marker()) }
+func (p *masqueProfile) enable() error { return createMarker(p.marker()) }
+
+func (p *masqueProfile) mode() string {
+	if !p.enabled() {
+		return "off"
+	}
+	if privateMarker(p.primaryMarker()) {
+		return "primary"
+	}
+	return "hybrid"
+}
+
+func (p *masqueProfile) setMode(mode string) error {
+	if mode != "primary" && mode != "hybrid" {
+		return errors.New("unknown CONNECT-IP mode")
+	}
+	path := p.primaryMarker()
+	previous := privateMarker(path)
+	if previous == (mode == "primary") {
+		return p.enable()
+	}
+	var err error
+	if previous {
+		err = os.Remove(path)
+	} else {
+		err = createMarker(path)
+	}
+	if err != nil {
+		return err
+	}
+	if err = p.enable(); err != nil {
+		if previous {
+			return errors.Join(err, createMarker(path))
+		}
+		return errors.Join(err, os.Remove(path))
+	}
+	return nil
+}
+
 func (p *masqueProfile) disable() error {
 	err := os.Remove(p.marker())
 	if os.IsNotExist(err) {
@@ -149,6 +192,7 @@ func (p *masqueProfile) disable() error {
 	}
 	return err
 }
+
 func (p *masqueProfile) plan() *core.MasquePlan {
 	if p == nil {
 		return nil
@@ -156,9 +200,34 @@ func (p *masqueProfile) plan() *core.MasquePlan {
 	return &core.MasquePlan{IPv4: netip.MustParseAddr(p.Credentials.Server), IPv6: netip.MustParseAddr(p.IPv6), Enabled: p.enabled}
 }
 
-func (p *startupPaths) loadMasque(s Server) {
+func masquePreference(s Server) string {
 	dir, err := masqueDir(s)
-	if err != nil || p.hy2.uri == "" || p.reality.uri == "" || utils.ReadLegMode() != utils.LegAdaptive || len(s.Schedule().Rungs()) < 2 || !(&masqueProfile{dir: dir}).enabled() {
+	if err != nil {
+		return "off"
+	}
+	return (&masqueProfile{dir: dir}).mode()
+}
+
+// The gateway uses a literal IPv4 address. Neither a HY2 handshake nor
+// a working TCP fallback is needed to try the verified H3 endpoint.
+func primaryStartup(s Server) (startupPaths, error) {
+	if ip, err := netip.ParseAddr(s.IP); err != nil || !ip.Is4() {
+		return startupPaths{}, errors.New("missing CONNECT-IP node IPv4")
+	}
+	ends, err := s.endpoints("reality")
+	if err != nil {
+		return startupPaths{}, err
+	}
+	p := startupPaths{masquePrimary: true, reality: ends[0]}
+	p.loadMasque(s)
+	return p, nil
+}
+
+func (p *startupPaths) loadMasque(s Server) {
+	if p.reality.uri == "" || utils.ReadLegMode() != utils.LegAdaptive {
+		return
+	}
+	if !p.masquePrimary && (p.hy2.uri == "" || len(s.Schedule().Rungs()) < 2 || masquePreference(s) != "hybrid") {
 		return
 	}
 	candidate, err := readMasqueProfile(s)
@@ -166,7 +235,7 @@ func (p *startupPaths) loadMasque(s Server) {
 		_, err = core.QualifiedMasqueEngine()
 	}
 	if err != nil {
-		fmt.Println("CONNECT-IP registration or engine unavailable. Keeping the standard transports.")
+		fmt.Println("CONNECT-IP registration or engine unavailable. Keeping the standard engine.")
 		return
 	}
 	p.masque = candidate

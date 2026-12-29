@@ -43,6 +43,10 @@ func runInteractive(_ *cobra.Command, args []string) error {
 		fmt.Println("Live: daemon unavailable")
 		return nil
 	}
+	if liveMasquePrimary() {
+		fmt.Println("Live: HY2 split inactive in CONNECT-IP primary mode.")
+		return nil
+	}
 	c := core.NewClashClient("127.0.0.1:9090")
 	member, err := c.Selection(core.ProxySelectorTag)
 	if err != nil {

@@ -213,6 +213,7 @@ type DefaultDomainResolver struct {
 }
 
 type RouteRule struct {
+	Strategy        string      `json:"strategy,omitempty"`
 	DomainRegex     []string    `json:"domain_regex,omitempty"`
 	NoDrop          bool        `json:"no_drop,omitempty"`
 	IPVersion       int         `json:"ip_version,omitempty"`

@@ -198,13 +198,15 @@ func TestMasqueLocalConnectIP(t *testing.T) {
 	if err != nil || proof.UDP4 == 0 || proof.UDP6 == 0 || proof.IPv4 != 0 || proof.IPv6 != 0 || proof.Ready() {
 		t.Fatalf("isolated relay failed: %+v %v", proof, err)
 	}
-	fake := checkMasqueRouting(t, bin, c, ep, "")
-	checkMasqueRouting(t, bin, c, ep, fake)
+	for _, primary := range []bool{false, true} {
+		fake := checkMasqueRouting(t, bin, c, ep, "", primary)
+		checkMasqueRouting(t, bin, c, ep, fake, primary)
+	}
 }
 
 // Exercise the real selector and resolver, with synthetic listeners standing
 // in for the TUN. An unselected route always terminates locally at block.
-func checkMasqueRouting(t *testing.T, bin string, c config.MasqueCredentials, ep config.MasqueEndpointOptions, fake string) string {
+func checkMasqueRouting(t *testing.T, bin string, c config.MasqueCredentials, ep config.MasqueEndpointOptions, fake string, primary bool) string {
 	t.Helper()
 	api, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -234,7 +236,22 @@ func checkMasqueRouting(t *testing.T, bin string, c config.MasqueCredentials, ep
 			{IPCIDR: []string{"0.0.0.0/0"}, Outbound: "proxy"},
 		}},
 	}
-	if err = cfg.EnableMasque(c); err != nil {
+	selector, fallback := core.MasqueSelector, core.ProxySelectorTag
+	if primary {
+		node := testDualNode()
+		leg, e := config.ParseOutbound(node.StandbyURIForHost(c.Server))
+		if e != nil {
+			t.Fatal(e)
+		}
+		leg.Tag = core.ProxySelectorTag
+		cfg.Outbounds = []config.OutboundConfig{*leg}
+		if err = cfg.EnableMasquePrimary(c); err != nil {
+			t.Fatal(err)
+		}
+		selector, fallback = core.ProxySelectorTag, core.RealityLegTag
+		// Unselected traffic cannot leave this test, even if routing regresses.
+		cfg.Outbounds[0] = config.OutboundConfig{Type: "block", Tag: fallback}
+	} else if err = cfg.EnableMasque(c); err != nil {
 		t.Fatal(err)
 	}
 	cfg.Endpoints[0] = ep
@@ -272,12 +289,12 @@ func checkMasqueRouting(t *testing.T, bin string, c config.MasqueCredentials, ep
 	}
 	clash := core.NewClashClient(api.Addr().String())
 	assertSelection := func(want string) {
-		got, e := clash.Selection(core.MasqueSelector)
+		got, e := clash.Selection(selector)
 		if e != nil || got != want {
 			t.Fatal("selector readback", got, e)
 		}
 	}
-	assertSelection(core.ProxySelectorTag)
+	assertSelection(fallback)
 	resolver := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "udp4", dns.LocalAddr().String())
 	}}
@@ -297,7 +314,7 @@ func checkMasqueRouting(t *testing.T, bin string, c config.MasqueCredentials, ep
 	if d, err := resolver.LookupNetIP(ctx, "ip6", "direct.invalid."); len(d) != 0 || !errors.As(err, &dnsErr) || !dnsErr.IsNotFound {
 		t.Fatal("unexpected direct AAAA", d, err)
 	}
-	if err = clash.SelectProxy(core.MasqueSelector, core.MasqueEndpoint); err != nil {
+	if err = clash.SelectProxy(selector, core.MasqueEndpoint); err != nil {
 		t.Fatal(err)
 	}
 	assertSelection(core.MasqueEndpoint)
@@ -316,10 +333,10 @@ func checkMasqueRouting(t *testing.T, bin string, c config.MasqueCredentials, ep
 	if n, err := conn.Read(buf); err != nil || !bytes.Equal(packet, buf[:n]) {
 		t.Fatalf("UDP route %s %d %v", target, n, err)
 	}
-	if err = clash.FollowPrimary(); err != nil {
+	if err = clash.RetireMasque(primary); err != nil {
 		t.Fatal(err)
 	}
-	assertSelection(core.ProxySelectorTag)
+	assertSelection(fallback)
 	if err = proc.cmd.Process.Signal(os.Interrupt); err != nil {
 		t.Fatal(err)
 	}
@@ -424,5 +441,189 @@ func TestMasqueStartupAndPin(t *testing.T) {
 			}
 		}
 
+	}
+	// Why: the beta and stable engine parse different schemas. Submit the
+	// actual config on initial boot, a link change and stable recovery.
+	if err = utils.WriteLeg(utils.LegAdaptive); err != nil {
+		t.Fatal(err)
+	}
+	if err = profile.setMode("primary"); err != nil {
+		t.Fatal(err)
+	}
+	if err = profile.enable(); err != nil || profile.mode() != "primary" {
+		t.Fatal("on reset the primary preference", err)
+	}
+	srv.Password, srv.TLSCertPEM = "", ""
+	paths, err := selectStartupPaths(t.Context(), srv, nil)
+	if err != nil || paths.masque == nil || !paths.masquePrimary || paths.hy2.uri != "" || paths.interactiveTag(srv.Schedule()) != "" {
+		t.Fatal("invalid primary graph", err)
+	}
+	path := utils.SingboxConfigPath()
+	inspect := func(primary bool) {
+		t.Helper()
+		raw, e := os.ReadFile(path)
+		var cfg config.SingboxConfig
+		if e != nil || json.Unmarshal(raw, &cfg) != nil || (len(cfg.Endpoints) == 1) != primary {
+			t.Fatal("invalid primary config")
+		}
+		gate := false
+		for _, in := range cfg.Inbounds {
+			if in.ListenPort == core.RealityEgressPort && in.OverrideAddress == "one.one.one.one" && in.Listen == "127.0.0.1" {
+				gate = true
+			}
+		}
+		if !gate {
+			t.Fatal("missing production exit proof")
+		}
+		for _, o := range cfg.Outbounds {
+			if o.Type == "hysteria2" || o.Tag == core.MasqueSelector || o.Tag == core.Hy2ProbeSelectorTag {
+				t.Fatal("restored HY2")
+			}
+		}
+	}
+	if err = saveStartupConfig(paths, path, core.PreflightEngine, srv.IP, srv.IPv6); err != nil {
+		t.Fatal(err)
+	}
+	inspect(true)
+	if plan, e := paths.replanEngine(srv, path, "")(t.Context(), nil, true); e != nil || plan != nil {
+		t.Fatal("HY2 replan during link change", e)
+	}
+	inspect(true)
+	if _, e := exec.LookPath("sing-box"); e == nil {
+		launch, replan, e := paths.masquePlan(srv, path, "").Recovery()
+		if e != nil || launch != nil || replan == nil {
+			t.Fatal("REALITY-only recovery", e)
+		}
+		inspect(false)
+		if plan, e := replan(t.Context(), nil, true); e != nil || plan != nil {
+			t.Fatal("invalid stable replan", e)
+		}
+		inspect(false)
+	}
+	if err = profile.setMode("hybrid"); err != nil || profile.mode() != "hybrid" {
+		t.Fatal("cannot restore hybrid", err)
+	}
+	if err = profile.disable(); err != nil || profile.mode() != "off" {
+		t.Fatal("cannot disable relay", err)
+	}
+
+}
+
+// Why: primary must boot without a single HY2 probe, even when both
+// legacy reachability probes would fail. A missing beta may use REALITY
+// alone. Manual pins must still opt out of the special startup path.
+func TestMasquePrimaryStartup(t *testing.T) {
+	s, c, _ := masqueFixture(t)
+	srv := testDualNode()
+	srv.IP, srv.IPv6, srv.DeployID, srv.InstanceID, srv.Verification = s.IP, s.IPv6, s.DeployID, s.InstanceID, s.Verification
+	srv.Password, srv.DownMbps = "", 0
+	p, err := newMasqueProfile(srv, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = p.save(); err != nil {
+		t.Fatal(err)
+	}
+	if err = p.setMode("primary"); err != nil {
+		t.Fatal(err)
+	}
+	if err = utils.WriteLeg(utils.LegAdaptive); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{utils.LegAdaptive, utils.LegReality, utils.LegHy2} {
+		if err = utils.WriteLeg(mode); err != nil {
+			t.Fatal(err)
+		}
+		called := make(chan string, 1)
+		paths, err := selectStartupPaths(t.Context(), srv, func(_ context.Context, leg, _ string, _ time.Duration) (time.Duration, utils.ProbeVerdict, error) {
+			select {
+			case called <- leg:
+			default:
+			}
+			return 0, utils.ProbeAlive, nil
+		})
+		if mode == utils.LegAdaptive {
+			if err != nil || len(called) != 0 || paths.hy2.uri != "" || paths.reality.uri != srv.StandbyURIForHost(srv.IP) || paths.masque != nil || paths.launchLimit(srv.Schedule()) != 0 {
+				t.Fatalf("independent fallback required, probes=%d hy2=%t reality=%t err=%v", len(called), paths.hy2.uri != "", paths.reality.uri != "", err)
+			}
+		} else if len(called) == 0 && err == nil {
+			t.Fatal("manual pin ignored")
+		}
+	}
+}
+
+// Why: the enabled file predates primary. A partial write, unknown mode,
+// or world-readable marker cannot opt users into a different engine.
+func TestMasquePrimaryMarker(t *testing.T) {
+	p := &masqueProfile{dir: t.TempDir()}
+	for _, tt := range []struct {
+		value   string
+		mode    os.FileMode
+		enabled bool
+	}{
+		{"", 0600, true}, {"primary\n", 0600, false}, {"primary", 0600, false}, {"primary\n", 0644, false}, {"hybrid\n", 0600, false},
+	} {
+		if err := os.WriteFile(p.marker(), []byte(tt.value), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(p.marker(), tt.mode); err != nil {
+			t.Fatal(err)
+		}
+		if p.enabled() != tt.enabled {
+			t.Errorf("enabled for %q %o = %v", tt.value, tt.mode, p.enabled())
+		}
+	}
+}
+
+// Why: changing the next start must leave a previously installed daemon
+// active. It still reads the original zero-length opt-in every 30 seconds.
+func TestMasquePrimaryLegacyDaemon(t *testing.T) {
+	p := &masqueProfile{dir: t.TempDir()}
+	if err := p.enable(); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Lstat(p.marker())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = p.setMode("primary"); err != nil {
+		t.Fatal(err)
+	}
+	st, err := os.Lstat(p.marker())
+	if err != nil || st.Size() != 0 || !os.SameFile(before, st) || p.mode() != "primary" {
+		t.Fatal("old supervisor will retire the live relay")
+	}
+	if err = p.setMode("hybrid"); err != nil || p.mode() != "hybrid" {
+		t.Fatal("hybrid", err)
+	}
+	if err = os.Symlink(p.marker(), filepath.Join(p.dir, "masque.primary")); err != nil {
+		t.Fatal(err)
+	}
+	if p.mode() != "hybrid" || p.setMode("primary") == nil {
+		t.Fatal("invalid primary marker accepted")
+	}
+	if !p.enabled() {
+		t.Fatal("registration lost")
+	}
+}
+
+// Why: an unreadable opt-in must not leave a primary preference behind
+// after a rejected activation or discard the previous preference.
+func TestMasquePrimaryPreferenceRollback(t *testing.T) {
+	p := &masqueProfile{dir: t.TempDir()}
+	if err := os.WriteFile(p.marker(), []byte("unexpected"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.setMode("primary"); err == nil {
+		t.Fatal("invalid opt-in accepted")
+	}
+	if _, err := os.Lstat(p.primaryMarker()); !os.IsNotExist(err) {
+		t.Fatal("failed switch left a primary marker")
+	}
+	if err := os.WriteFile(p.primaryMarker(), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.setMode("hybrid"); err == nil || !privateMarker(p.primaryMarker()) {
+		t.Fatal("lost previous preference")
 	}
 }

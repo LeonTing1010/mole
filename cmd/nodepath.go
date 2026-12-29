@@ -31,9 +31,11 @@ func (s Server) hosts() []string {
 func (s Server) endpoints(leg string) ([]nodeEndpoint, error) {
 	var endpoints []nodeEndpoint
 	for _, host := range s.hosts() {
-		uri := s.URIForHost(host)
+		var uri string
 		if leg == "reality" && !s.isReality() {
 			uri = s.StandbyURIForHost(host)
+		} else {
+			uri = s.URIForHost(host)
 		}
 		out, err := config.ParseOutbound(uri)
 		if err != nil {
@@ -88,10 +90,11 @@ func firstReachable[T any](parent context.Context, candidates []T, check func(co
 }
 
 type startupPaths struct {
-	masque       *masqueProfile
-	launch       *core.Launch
-	webTag       string
-	hy2, reality nodeEndpoint
+	masquePrimary bool
+	masque        *masqueProfile
+	launch        *core.Launch
+	webTag        string
+	hy2, reality  nodeEndpoint
 }
 
 // probeRoundTimeouts — three rounds of increasing budget to cover transient
@@ -102,6 +105,12 @@ type startupPaths struct {
 var probeRoundTimeouts = []time.Duration{800 * time.Millisecond, 1500 * time.Millisecond, 2500 * time.Millisecond}
 
 func selectStartupPaths(ctx context.Context, srv Server, probe func(context.Context, string, string, time.Duration) (time.Duration, utils.ProbeVerdict, error)) (startupPaths, error) {
+	if err := ctx.Err(); err != nil {
+		return startupPaths{}, err
+	}
+	if utils.ReadLegMode() == utils.LegAdaptive && masquePreference(srv) == "primary" {
+		return primaryStartup(srv)
+	}
 	var paths startupPaths
 	hy2, reality := wantsLegs(srv)
 	var udp, tcp []nodeEndpoint

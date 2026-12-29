@@ -136,7 +136,7 @@ mole leg reality     # pin to REALITY only
 mole leg hy2         # pin to hy2 only
 ```
 
-Adaptive mode needs both transports and an HY2 bandwidth ladder. Combine it
+The standard adaptive policy needs both transports and an HY2 bandwidth ladder. Combine it
 with `mole ceiling tune` for startup selection. The two modes have different
 traffic budgets.
 
@@ -145,9 +145,12 @@ traffic budgets.
 [CONNECT-IP setup and rollback](docs/masque.md) adds an authenticated
 HTTP/3 gateway on UDP/8443 to one verified deployment. An adaptive start
 checks both public exits and the UDP packet size before routing eligible
-traffic. Ordinary web TCP keeps the existing primary or interactive path.
-The opt-in uses a separately pinned beta engine and preserves the stable
-installation.
+traffic. In the default hybrid mode ordinary web TCP keeps the existing
+primary or interactive path. On an enrolled node, `mole masque primary`
+selects CONNECT-IP for proxied traffic and remote DNS with REALITY as
+fallback. This mode runs without HY2. Use `mole masque hybrid` to restore
+the split. Both choices apply at the next normal adaptive start. The opt-in
+uses a separately pinned beta engine and preserves the stable installation.
 
 ### Select the path before first use
 
@@ -381,7 +384,7 @@ mole down        [--destroy]                                      # tear down; o
 mole status                                                       # server, leg, rung, health, exit IP
 mole ceiling     [mbps|auto|tune]                                      # show or pin bandwidth rung
 mole leg         [auto|adaptive|reality|hy2]                               # show or pin leg mode
-mole masque      [status|check|enroll|on|off]                     # optional per-node CONNECT-IP
+mole masque      [status|check|enroll|on|primary|hybrid|off]      # optional per-node CONNECT-IP
 mole reload                                                       # reload custom-rules.json + hotrule-sets
 
 mole server deploy    [--name X --region Y --plan Z --no-reality --no-hy2]

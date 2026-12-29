@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -227,19 +228,30 @@ func saveStartupConfig(paths startupPaths, path string, check func(string) error
 	if err != nil {
 		return fmt.Errorf("build config: %w", err)
 	}
-	setting, mode := utils.ReadCeilingSetting(), utils.ReadLegMode()
-	if setting.Tune && paths.launch == nil {
-		cfg.EnableStartupTune()
-		cfg.EnableInteractive(paths.webTag)
-	}
-	if paths.launch != nil && (mode != utils.LegAdaptive || !setting.Tune || paths.launch.Limit != setting.Down || paths.launch.Split && !utils.InteractiveEnabled()) {
-		return fmt.Errorf("startup preferences changed during calibration")
-	}
-	if err := cfg.SetInitialRoute(mode, setting.Down, paths.webTag, paths.launch); err != nil {
-		return err
+	if paths.masquePrimary {
+		if paths.hy2.uri != "" || paths.reality.uri == "" || paths.launch != nil {
+			return fmt.Errorf("invalid CONNECT-IP primary graph")
+		}
+		cfg.AddPrimaryGate()
+	} else {
+		setting, mode := utils.ReadCeilingSetting(), utils.ReadLegMode()
+		if setting.Tune && paths.launch == nil {
+			cfg.EnableStartupTune()
+			cfg.EnableInteractive(paths.webTag)
+		}
+		if paths.launch != nil && (mode != utils.LegAdaptive || !setting.Tune || paths.launch.Limit != setting.Down || paths.launch.Split && !utils.InteractiveEnabled()) {
+			return fmt.Errorf("startup preferences changed during calibration")
+		}
+		if err := cfg.SetInitialRoute(mode, setting.Down, paths.webTag, paths.launch); err != nil {
+			return err
+		}
 	}
 	if paths.masque != nil {
-		if err := cfg.EnableMasque(paths.masque.Credentials); err != nil {
+		enable := cfg.EnableMasque
+		if paths.masquePrimary {
+			enable = cfg.EnableMasquePrimary
+		}
+		if err := enable(paths.masque.Credentials); err != nil {
 			return err
 		}
 		check = core.PreflightMasque
@@ -292,7 +304,9 @@ func serveTunnel(setup context.Context, began time.Time) error {
 	if err != nil {
 		return err
 	}
-	paths.loadMasque(*srv)
+	if !paths.masquePrimary {
+		paths.loadMasque(*srv)
+	}
 	paths.webTag = paths.interactiveTag(srv.Schedule())
 	// Calibrate with the same socket limits the production engine will use.
 	// Raise UDP socket buffers so hy2/QUIC can saturate the link on macOS, and
@@ -303,13 +317,14 @@ func serveTunnel(setup context.Context, began time.Time) error {
 	}
 	defer utils.RestoreNetworkStack()
 
+	dual := !paths.masquePrimary && srv.hasStandbyLeg()
 	limit := paths.launchLimit(srv.Schedule())
 	network := ""
-	if limit > 0 || srv.RealityRateAuto && srv.RealityDownMbps > 0 && srv.hasStandbyLeg() {
+	if limit > 0 || srv.RealityRateAuto && srv.RealityDownMbps > 0 && dual {
 		network = core.StartupNetworkKey(setup)
 	}
 	realityStart := srv.RealityDownMbps
-	if srv.RealityRateAuto && realityStart > 0 && srv.hasStandbyLeg() {
+	if srv.RealityRateAuto && realityStart > 0 && dual {
 		ceiling := srv.Schedule().RealityRateCeiling(realityStart)
 		if saved := utils.ReadTunedRealityRate(srv.Name, network, realityStart); saved > 0 && saved <= ceiling {
 			realityStart = saved
@@ -320,7 +335,7 @@ func serveTunnel(setup context.Context, began time.Time) error {
 	// The independent non-mux helper may wait for an optional TCP module.
 	// It must not delay an already qualified UDP route or race a rate push.
 	var pacing chan struct{}
-	if srv.hasStandbyLeg() && limit > 0 {
+	if dual && limit > 0 {
 		pacing = make(chan struct{})
 		paceCtx, stopPacing := context.WithCancel(setup)
 		uri := paths.reality.uri
@@ -399,7 +414,7 @@ func serveTunnel(setup context.Context, began time.Time) error {
 	// the same pattern as ssh keys and kubeconfig; persistence is the
 	// default and matches how users expect a long-term credential to work.
 
-	sup := core.NewSupervisor(cfgPath, srv.Name, core.SupervisorOpts{
+	opts := core.SupervisorOpts{
 		Masque:      paths.masquePlan(*srv, cfgPath, network),
 		Launch:      paths.launch,
 		PacingReady: pacing,
@@ -421,8 +436,8 @@ func serveTunnel(setup context.Context, began time.Time) error {
 		RealityRateAuto:  srv.RealityRateAuto,
 		BrutalGain:       srv.BrutalGain,
 		// The daemon builds the selector and the probe targets together.
-		HasRealityLeg:   srv.hasStandbyLeg(),
-		VerifyLegEgress: srv.hasStandbyLeg(),
+		HasRealityLeg:   dual,
+		VerifyLegEgress: dual,
 		WebTag:          paths.webTag,
 		// For the out-of-tunnel TCP probe that separates "the node refuses the
 		// port" from "the path drops it" when the leg is being re-tested.
@@ -458,7 +473,19 @@ func serveTunnel(setup context.Context, began time.Time) error {
 		// A lid-close destroy whose answer was lost leaves the local record
 		// claiming the server is alive. Ask the account rather than believe it.
 		VerifyServerGone: verifyActiveServerGone,
-	})
+	}
+	if paths.masquePrimary {
+		opts.PrimaryBegan = began
+		opts.PrimaryExit, err = netip.ParseAddr(srv.IP)
+		if err != nil || !opts.PrimaryExit.Is4() {
+			return fmt.Errorf("missing CONNECT-IP node IPv4")
+		}
+		opts.Schedule = core.BandwidthSchedule{}
+		opts.ObfsPassword = ""
+		opts.RealityRateMbps, opts.RealityRateStart, opts.BrutalGain = 0, 0, 0
+		opts.RealityRateAuto = false
+	}
+	sup := core.NewSupervisor(cfgPath, srv.Name, opts)
 
 	// A primary REALITY path must not open a long-lived multiplexed
 	// socket before the pacing attempt finishes. HY2 needs no such socket.
@@ -466,7 +493,7 @@ func serveTunnel(setup context.Context, began time.Time) error {
 		if paths.launch == nil || !paths.launch.HY2 {
 			<-pacing
 		}
-	} else if srv.hasStandbyLeg() {
+	} else if dual {
 		preflightPacing(setup, srv, paths.reality.uri, realityStart)
 	}
 
@@ -490,7 +517,7 @@ func serveTunnel(setup context.Context, began time.Time) error {
 	// confirmation before changing anything on a fresh node.
 	var tune sync.WaitGroup
 	tuneCtx, stopTune := context.WithCancel(ctx)
-	if tuneOnStart && srv.BrutalGain == 0 && srv.hasStandbyLeg() {
+	if tuneOnStart && srv.BrutalGain == 0 && dual {
 		tune.Go(func() {
 			if pacing != nil {
 				select {

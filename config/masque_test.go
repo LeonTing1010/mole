@@ -246,3 +246,67 @@ func TestScopedRulesStayInline(t *testing.T) {
 		t.Fatal("lost regex or family restriction")
 	}
 }
+
+// Why: a HY2 outage must not stop ordinary web, remote DNS, or UDP from
+// following the same verified path. Preserve direct and blocked decisions.
+func TestMasquePrimaryRoute(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	cred := MasqueCredentials{Server: "198.51.100.10", Password: "disposable", Certificate: "fixture"}
+	cfg, err := Build(testRealityURI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := slices.Clone(cfg.Route.Rules)
+	if err = cfg.EnableMasquePrimary(cred); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Route.Final != "proxy" || len(cfg.Endpoints) != 1 || len(cfg.Outbounds) != 4 || len(cfg.Inbounds[0].Address) != 2 {
+		t.Fatal("missing primary or unexpected extra transport")
+	}
+	var main, backup bool
+	for _, o := range cfg.Outbounds {
+		switch o.Tag {
+		case "proxy":
+			main = o.Type == "selector" && o.Default == core.RealityLegTag && slices.Equal(o.Outbounds, []string{core.RealityLegTag, core.MasqueEndpoint})
+		case core.RealityLegTag:
+			backup = o.Type == "vless" && o.TLS != nil && o.TLS.Reality != nil
+		case "block", "direct":
+		default:
+			t.Fatal("unexpected outbound", o.Tag)
+		}
+	}
+	if !main || !backup {
+		t.Fatal("unverified selector or no fallback")
+	}
+	if !slices.ContainsFunc(cfg.DNS.Servers, func(d DNSServer) bool { return d.Tag == "dns-remote" && d.Detour == "proxy" && d.Type == "tls" }) {
+		t.Fatal("resolver not on main selector")
+	}
+	var kept []RouteRule
+	for _, r := range cfg.Route.Rules {
+		if r.Outbound == core.MasqueSelector {
+			t.Fatal("hybrid selector retained")
+		}
+		if r.Action == "resolve" {
+			if r.Server != "dns-remote" {
+				t.Fatal("local resolution for proxied name")
+			}
+			continue
+		}
+		if len(kept) > 0 || r.Action == "sniff" {
+			kept = append(kept, r)
+		}
+	}
+	if !reflect.DeepEqual(kept, old) {
+		t.Fatal("changed routing precedence")
+	}
+	if !slices.ContainsFunc(cfg.Route.Rules, func(r RouteRule) bool { return r.Action == "reject" && r.NoDrop }) {
+		t.Fatal("lost domestic v6 pre-sniff reset")
+	}
+	hybrid, err := BuildWithStandby(testHy2URI, testRealityURI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hybrid.EnableMasquePrimary(cred) == nil {
+		t.Fatal("accepted HY2 graph")
+	}
+}

@@ -116,13 +116,24 @@ func CheckMasque(parent context.Context, p MasquePlan, targets [4]MasqueTarget) 
 	return proof
 }
 
-func (c *ClashClient) FollowPrimary() error {
+func masqueSelection(primary bool) (selector, fallback string) {
+	if primary {
+		return ProxySelectorTag, RealityLegTag
+	}
+	return MasqueSelector, ProxySelectorTag
+}
+
+// FollowPrimary is the hybrid relay fallback.
+func (c *ClashClient) FollowPrimary() error { return c.RetireMasque(false) }
+
+func (c *ClashClient) RetireMasque(primary bool) error {
+	selector, fallback := masqueSelection(primary)
 	ctx, cancel := context.WithTimeout(context.Background(), automaticSelectorTimeout)
 	defer cancel()
 	// A late acknowledgement can race the observation of the old value.
 	// Always order an explicit rollback before checking it.
-	_ = c.selectProxy(ctx, MasqueSelector, ProxySelectorTag)
-	if !c.selected(ctx, MasqueSelector, ProxySelectorTag) {
+	_ = c.selectProxy(ctx, selector, fallback)
+	if !c.selected(ctx, selector, fallback) {
 		return fmt.Errorf("CONNECT-IP fallback unconfirmed")
 	}
 	return nil
@@ -130,6 +141,13 @@ func (c *ClashClient) FollowPrimary() error {
 
 func (s *Supervisor) recordMasque(status string) {
 	s.stateMu.Lock()
+	if s.primaryExit.Is4() && s.state.MasqueStatus == "active" && status == "fallback" {
+		// Existing monitor sockets and in-flight samples belong to the
+		// retired path. Let the next request measure REALITY afresh.
+		s.tunnelClient().CloseIdleConnections()
+		s.probeGeneration.Add(1)
+		s.state.ResetPathEvidence()
+	}
 	s.state.MasqueStatus = status
 	s.stateMu.Unlock()
 }
@@ -139,13 +157,14 @@ func (s *Supervisor) recordMasque(status string) {
 func (s *Supervisor) confirmMasque(parent context.Context, p MasqueProof, current func() bool) error {
 	ctx, cancel := context.WithTimeout(parent, automaticSelectorTimeout)
 	defer cancel()
-	if p.Ready() && current() && s.clash.selected(ctx, MasqueSelector, ProxySelectorTag) && current() {
-		if err := s.clash.selectProxy(ctx, MasqueSelector, MasqueEndpoint); err == nil && s.clash.selected(ctx, MasqueSelector, MasqueEndpoint) && ctx.Err() == nil && current() {
+	selector, fallback := masqueSelection(s.primaryExit.Is4())
+	if p.Ready() && current() && s.clash.selected(ctx, selector, fallback) && current() {
+		if err := s.clash.selectProxy(ctx, selector, MasqueEndpoint); err == nil && s.clash.selected(ctx, selector, MasqueEndpoint) && ctx.Err() == nil && current() {
 			s.recordMasque("active")
 			return nil
 		}
 	}
-	if err := s.clash.FollowPrimary(); err != nil {
+	if err := s.clash.RetireMasque(s.primaryExit.Is4()); err != nil {
 		return err
 	}
 	s.recordMasque("fallback")
@@ -153,11 +172,24 @@ func (s *Supervisor) confirmMasque(parent context.Context, p MasqueProof, curren
 }
 
 func (s *Supervisor) masqueEnabled() bool {
-	return s.masque != nil && s.adaptiveEnabled() && (s.masque.Enabled == nil || s.masque.Enabled())
+	if s.masque == nil || s.masque.Enabled != nil && !s.masque.Enabled() {
+		return false
+	}
+	if s.primaryExit.Is4() {
+		return utils.ReadLegMode() == utils.LegAdaptive
+	}
+	return s.adaptiveEnabled()
 }
 
 func (s *Supervisor) verifyPaths(ctx context.Context, plan *Launch, link uint64) error {
 	if s.masque == nil {
+		if s.primaryExit.Is4() {
+			if err := s.waitClashReady(ctx, 4*time.Second); err != nil {
+				return err
+			}
+			s.recordMasque("standard-engine")
+			return s.verifyPrimary(ctx, link, SingboxPID())
+		}
 		if plan == nil {
 			return nil
 		}
@@ -177,7 +209,11 @@ func (s *Supervisor) verifyPaths(ctx context.Context, plan *Launch, link uint64)
 	}
 	// The optional route must not hold up a working primary for a full
 	// transport timeout. Budget includes cold QUIC and both exit handshakes.
-	gate, cancel := context.WithTimeout(ctx, 2*time.Second)
+	timeout := 2 * time.Second
+	if s.primaryExit.Is4() {
+		timeout = 4 * time.Second
+	}
+	gate, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	proof := make(chan MasqueProof, 1)
 	go func() {
@@ -198,6 +234,11 @@ func (s *Supervisor) verifyPaths(ctx context.Context, plan *Launch, link uint64)
 	if err := s.confirmMasque(ctx, p, current); err != nil {
 		return err
 	}
+	if s.primaryExit.Is4() {
+		if err := s.verifyPrimary(ctx, link, pid); err != nil {
+			return err
+		}
+	}
 	s.masqueLink.Store(link)
 	if plan != nil && !plan.Began.IsZero() {
 		s.stateMu.Lock()
@@ -208,6 +249,66 @@ func (s *Supervisor) verifyPaths(ctx context.Context, plan *Launch, link uint64)
 	}
 	log.Printf("CONNECT-IP startup: IPv4=%t IPv6=%t UDP4=%t UDP6=%t", p.IPv4 > 0, p.IPv6 > 0, p.UDP4 > 0, p.UDP6 > 0)
 	return ctx.Err()
+}
+
+// Prove the actual DNS + HTTPS path after promotion. Fixed endpoint gates
+// alone can pass even when a proxy-bound domain cannot be resolved.
+func (s *Supervisor) verifyPrimary(ctx context.Context, link uint64, pid int) error {
+	return s.checkPrimary(ctx, func() bool {
+		select {
+		case <-s.stopCh:
+			return false
+		default:
+		}
+		return ctx.Err() == nil && pid != 0 && pid == SingboxPID() && link == s.linkGeneration.Load()
+	}, func() time.Duration { return masqueExit(ctx, RealityEgressPort, s.primaryExit) })
+}
+
+func (s *Supervisor) checkPrimary(ctx context.Context, current func() bool, probe func() time.Duration) error {
+	active := s.snapshot().MasqueStatus == "active"
+	member := RealityLegTag
+	if active {
+		member = MasqueEndpoint
+	}
+	for {
+		if !current() {
+			return errObsoleteLegDecision
+		}
+		delay := probe()
+		if !current() {
+			return errObsoleteLegDecision
+		}
+		if delay > 0 && (s.masque == nil || s.clash.selected(ctx, ProxySelectorTag, member)) && current() && (!active || s.masqueEnabled()) {
+			s.stateMu.Lock()
+			if !current() {
+				s.stateMu.Unlock()
+				return errObsoleteLegDecision
+			}
+			s.state.StartupMember, s.state.StartupSource = member, "connect-ip-primary"
+			if !s.primaryBegan.IsZero() {
+				s.state.StartupElapsedMs = time.Since(s.primaryBegan).Milliseconds()
+			}
+			s.state.LastProbeAt = time.Now()
+			s.state.LastProbeVerdict, s.state.LastProbeError = utils.ProbeAlive, ""
+			s.state.LastLatencyMs, s.state.ConsecutiveFails, s.state.ConsecutiveOK = int(delay.Milliseconds()), 0, 1
+			s.state.LastKeepaliveAt = s.state.LastProbeAt
+			s.state.RecordKeepaliveSuccess(int(delay.Milliseconds()))
+			s.stateMu.Unlock()
+			return nil
+		}
+		if !active {
+			return fmt.Errorf("primary DNS or HTTPS exit unconfirmed")
+		}
+		if err := s.clash.RetireMasque(true); err != nil {
+			return err
+		}
+		s.recordMasque("fallback")
+		active, member = false, RealityLegTag
+	}
+}
+
+func primaryDeliveryFailed(st *utils.State) bool {
+	return st.MasquePrimary && !st.LinkBad && (st.ConsecutiveFails >= 2 || st.KeepaliveFails >= utils.KeepaliveFailThreshold)
 }
 
 // Health may only retire a route. Re-enabling always requires a new
@@ -251,9 +352,13 @@ func (s *Supervisor) runMasqueHealth(ctx context.Context) {
 				healthy = CheckMasque(ctx, *s.masque, targets).Ready()
 			}
 		}
+		selector, _ := masqueSelection(s.primaryExit.Is4())
+		if s.primaryExit.Is4() && primaryDeliveryFailed(s.snapshot()) {
+			healthy = false
+		}
 		s.masqueMu.Lock()
-		if valid() && (!healthy || !s.masqueEnabled() || s.masqueLink.Load() != s.linkGeneration.Load() || !s.clash.selected(ctx, MasqueSelector, MasqueEndpoint)) {
-			if err := s.clash.FollowPrimary(); err == nil {
+		if valid() && (!healthy || !s.masqueEnabled() || s.masqueLink.Load() != s.linkGeneration.Load() || !s.clash.selected(ctx, selector, MasqueEndpoint)) {
+			if err := s.clash.RetireMasque(s.primaryExit.Is4()); err == nil {
 				s.recordMasque("fallback")
 				_ = utils.WriteState(s.snapshot())
 				log.Print("CONNECT-IP retired until next verified start")

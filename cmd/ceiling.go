@@ -47,6 +47,10 @@ func runCeiling(_ *cobra.Command, args []string) error {
 	}
 
 	if len(args) == 0 {
+		if liveMasquePrimary() {
+			fmt.Println("HY2 ceiling inactive in CONNECT-IP primary mode.")
+			return nil
+		}
 		printCeiling(srv, sched, rungs)
 		if srv.RealityDownMbps > 0 {
 			fmt.Printf("REALITY TCP Brutal setting: %d Mbps (see mole status for active TCP pacing)\n", srv.RealityDownMbps)
@@ -61,6 +65,10 @@ func runCeiling(_ *cobra.Command, args []string) error {
 		seed := currentRung(srv)
 		if err := utils.WriteCeilingSetting(utils.CeilingSetting{Down: seed, Tune: true}); err != nil {
 			return fmt.Errorf("enable startup ceiling tuning: %w", err)
+		}
+		if liveMasquePrimary() {
+			fmt.Println("Saved for the next HY2 start. CONNECT-IP is unchanged.")
+			return nil
 		}
 		if utils.ReadLegMode() == utils.LegAdaptive {
 			fmt.Printf("Adaptive HY2 tuning requested (limit %d Mbps). Startup selection takes effect at the next normal start.\n", seed)
@@ -97,6 +105,10 @@ func runCeiling(_ *cobra.Command, args []string) error {
 		return fmt.Errorf("write ceiling pin: %w", err)
 	}
 
+	if liveMasquePrimary() {
+		fmt.Println("Saved for the next HY2 start. CONNECT-IP is unchanged.")
+		return nil
+	}
 	pid, perr := utils.ReadPID()
 	if perr != nil || !utils.IsRunning(pid) {
 		fmt.Printf("Ceiling pinned to %d Mbps — will apply when mole starts.\n", target)

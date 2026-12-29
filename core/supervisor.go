@@ -9,6 +9,7 @@ import (
 	"math/rand"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/exec"
 	"sync"
@@ -23,15 +24,17 @@ type ReplanFunc func(context.Context, *Launch, bool) (*Launch, error)
 
 // Supervisor keeps sing-box alive and probes VPS health for status reporting.
 type Supervisor struct {
-	masque      *MasquePlan
-	masqueMu    sync.Mutex
-	masqueLink  atomic.Uint64
-	pacingReady <-chan struct{}
-	rebuilding  atomic.Bool
-	replan      ReplanFunc
-	launch      atomic.Pointer[Launch]
-	pending     *Launch // lifecycle worker only, until the replacement passes its gate
-	configPath  string
+	primaryExit  netip.Addr
+	primaryBegan time.Time // initial startup and then lifecycle worker only
+	masque       *MasquePlan
+	masqueMu     sync.Mutex
+	masqueLink   atomic.Uint64
+	pacingReady  <-chan struct{}
+	rebuilding   atomic.Bool
+	replan       ReplanFunc
+	launch       atomic.Pointer[Launch]
+	pending      *Launch // lifecycle worker only, until the replacement passes its gate
+	configPath   string
 	// onRulesChanged 重新编译域名 rule-set，返回域名条数。由 cmd 层注入以避开
 	// core→config 的循环依赖（config 已 import core）。nil = 关闭规则热更。
 	onRulesChanged func() (int, error)
@@ -172,7 +175,10 @@ type Supervisor struct {
 
 // SupervisorOpts controls the supervisor's probe cadence. Zero values get sane defaults.
 type SupervisorOpts struct {
-	Masque *MasquePlan
+	// PrimaryExit also identifies a REALITY-only recovery after a failed beta start.
+	PrimaryExit  netip.Addr
+	PrimaryBegan time.Time
+	Masque       *MasquePlan
 	// PacingReady closes after the optional TCP rule preflight. An elected
 	// HY2 path can serve immediately without creating a standby mux pool.
 	PacingReady <-chan struct{}
@@ -291,6 +297,8 @@ func NewSupervisor(configPath, serverName string, opts SupervisorOpts) *Supervis
 		opts.ProbeTimeMs = 5000
 	}
 	s := &Supervisor{
+		primaryExit:       opts.PrimaryExit,
+		primaryBegan:      opts.PrimaryBegan,
 		masque:            opts.Masque,
 		pacingReady:       opts.PacingReady,
 		replan:            opts.Replan,
@@ -324,10 +332,11 @@ func NewSupervisor(configPath, serverName string, opts SupervisorOpts) *Supervis
 		linkPoke:          make(chan struct{}, 1),
 		clash:             NewClashClient(opts.ClashAddr),
 		state: &utils.State{
-			Mode:      utils.ModeProxy,
-			PID:       os.Getpid(),
-			Server:    serverName,
-			StartedAt: time.Now(),
+			MasquePrimary: opts.PrimaryExit.Is4(),
+			Mode:          utils.ModeProxy,
+			PID:           os.Getpid(),
+			Server:        serverName,
+			StartedAt:     time.Now(),
 		},
 		lastHealth: utils.HealthOK,
 		stopCh:     make(chan struct{}),
@@ -551,7 +560,13 @@ func (s *Supervisor) probeOnce() {
 		verdict utils.ProbeVerdict
 		err     error
 	)
-	if s.probeAddr != "" {
+	if s.primaryExit.Is4() {
+		rtt := masqueExit(context.Background(), RealityEgressPort, s.primaryExit)
+		delay, verdict = int(rtt.Milliseconds()), utils.ProbeAlive
+		if rtt == 0 {
+			verdict, err = utils.ProbeError, errors.New("primary HTTPS exit unconfirmed")
+		}
+	} else if s.probeAddr != "" {
 		// Direct (interface-bound, outside-the-tunnel) probe to the VPS hy2
 		// endpoint; see ProbeHy2UDP for why both properties matter.
 		rtt, v, perr := ProbeHy2UDP(s.probeAddr, s.obfsPassword, time.Duration(s.probeTimeMs)*time.Millisecond)
@@ -1002,8 +1017,10 @@ func (s *Supervisor) keepaliveOnce() {
 		// traffic is CARRIED that has stopped working. The fallback is for a
 		// primary that stayed dark; abandoning the fallback is for an hy2 that
 		// turned out dark too. See keepaliveLegAction.
-		action = keepaliveLegAction(s.state.KeepaliveFails,
-			s.state.LastProbeVerdict == utils.ProbeAlive, !s.state.LinkBad, s.activeOnHy2(), s.onFallback(), utils.ReadLeg())
+		if !s.primaryExit.Is4() {
+			action = keepaliveLegAction(s.state.KeepaliveFails,
+				s.state.LastProbeVerdict == utils.ProbeAlive, !s.state.LinkBad, s.activeOnHy2(), s.onFallback(), utils.ReadLeg())
+		}
 	} else {
 		s.state.RecordKeepaliveSuccess(delay)
 	}

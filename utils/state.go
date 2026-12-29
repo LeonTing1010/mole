@@ -44,6 +44,7 @@ const (
 // State is the supervisor's live view of the connection, persisted so that
 // `mole status` can read it without IPC.
 type State struct {
+	MasquePrimary    bool         `json:"masque_primary,omitempty"`
 	MasqueStatus     string       `json:"masque_status,omitempty"`
 	StartupElapsedMs int64        `json:"startup_elapsed_ms,omitempty"`
 	StartupMember    string       `json:"startup_member,omitempty"`

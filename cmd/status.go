@@ -105,6 +105,10 @@ func printSupervisorState() {
 			fmt.Printf("   Mode:    🔴 proxy — this Mac has no uplink (%s); the tunnel resumes on its own when the network returns\n",
 				st.LastProbeError)
 		case utils.HealthPathDead:
+			if st.MasquePrimary {
+				fmt.Println("   Mode:    🟡 proxy — HTTPS delivery is failing on the selected path")
+				break
+			}
 			// Two flavors, same advice: restarting won't help, it usually
 			// clears on its own in ~10–15min.
 			if st.ConsecutiveFails >= utils.ProbeSilentThreshold {
@@ -123,6 +127,8 @@ func printSupervisorState() {
 			if st.SlowNewFlows {
 				// The synthetic window is not evidence that every new site hangs.
 				fmt.Printf("   Mode:    🟡 proxy — synthetic probe window degraded (last %s); see Dials for slow replies versus failures\n", dialLast(st))
+			} else if st.MasquePrimary {
+				fmt.Printf("   Mode:    🟡 proxy — %d primary exit checks failed\n", st.ConsecutiveFails)
 			} else {
 				// The probe opens a new five-tuple each time and this path
 				// loses ~20% of those first packets.
@@ -134,6 +140,8 @@ func printSupervisorState() {
 				fmt.Printf("   Mode:    🟡 proxy — collecting probe samples (%d/%d); %d slow or failed\n", len(st.DialSamples), utils.DialWindow, st.DialBad())
 			} else if st.DialBad() > 0 {
 				fmt.Printf("   Mode:    🟡 proxy — %d/%d probe requests slow or failed; see Dials for breakdown\n", st.DialBad(), len(st.DialSamples))
+			} else if st.MasquePrimary && st.LastLatencyMs > 0 {
+				fmt.Printf("   Mode:    🟢 proxy — HTTPS exit verified (%dms)\n", st.LastLatencyMs)
 			} else if st.LastLatencyMs > 0 {
 				fmt.Printf("   Mode:    🟢 proxy — VPS healthy (%dms)\n", st.LastLatencyMs)
 			} else {
@@ -154,6 +162,9 @@ func printSupervisorState() {
 	// name the disagreement instead of hiding it: past the settling window a
 	// standing mismatch means the scheduler has lost the selector.
 	printLaunch(st)
+	if st.MasquePrimary {
+		fmt.Printf("   Route:   %s\n", routeLine(st))
+	}
 	if st.BandwidthProfile != "" {
 		tcpProfile := realityPacingStatus(st)
 		live, onStandby := 0, false
@@ -349,7 +360,11 @@ func statusHealthy(st *utils.State) bool {
 func printCompact(st *utils.State) {
 	var parts []string
 	if st.LastLatencyMs > 0 {
-		parts = append(parts, fmt.Sprintf("VPS %d ms", st.LastLatencyMs))
+		name := "VPS"
+		if st.MasquePrimary {
+			name = "HTTPS exit"
+		}
+		parts = append(parts, fmt.Sprintf("%s %d ms", name, st.LastLatencyMs))
 	}
 	if !st.LinkLastAt.IsZero() && st.LinkGateway != "" {
 		parts = append(parts, fmt.Sprintf("gateway %d ms", st.LinkMedianMs()))
@@ -379,6 +394,19 @@ func realityPacingStatus(st *utils.State) string {
 // routeLine names the leg actually carrying traffic and its pacing rate, in
 // terms of what it means rather than the scheduler's internal profile name.
 func routeLine(st *utils.State) string {
+	if st.MasquePrimary {
+		if st.MasqueStatus == "standard-engine" {
+			return "REALITY (TCP), standard engine"
+		}
+		now, err := core.NewClashClient("127.0.0.1:9090").Selection(core.ProxySelectorTag)
+		if err == nil && now == core.MasqueEndpoint {
+			return "CONNECT-IP (HTTP/3, UDP/8443), primary"
+		}
+		if err == nil && now == core.RealityLegTag {
+			return "REALITY (TCP), CONNECT-IP fallback"
+		}
+		return "CONNECT-IP primary, live selector unconfirmed"
+	}
 	onStandby := false
 	if now, err := core.NewClashClient("127.0.0.1:9090").Selection(core.ProxySelectorTag); err == nil {
 		onStandby = now == core.RealityLegTag
@@ -418,7 +446,7 @@ func printLidShort(st *utils.State) {
 // question `mole status` is actually being asked.
 func printHints(st *utils.State) {
 	var hints []string
-	if utils.ReadLeg() == utils.LegHy2 {
+	if utils.ReadLeg() == utils.LegHy2 && !st.MasquePrimary {
 		hints = append(hints, "hy2 (UDP) is pinned and is throttled on many paths — if sites stall, try `mole leg reality`.")
 	}
 	switch st.Health() {
@@ -429,7 +457,9 @@ func printHints(st *utils.State) {
 	case utils.HealthPathDead:
 		hints = append(hints, "Restarting rarely helps a dark path; if it persists, a fresh node/IP does — `mole server deploy --region nrt`.")
 	case utils.HealthDegraded:
-		if st.ConsecutiveFails >= utils.ProbeSilentThreshold {
+		if st.MasquePrimary {
+			hints = append(hints, "Check the selected path with mole masque status.")
+		} else if st.ConsecutiveFails >= utils.ProbeSilentThreshold {
 			hints = append(hints, "Probes outside the tunnel are dark but the tunnel itself works; this usually clears on its own, otherwise a fresh node/IP.")
 		} else {
 			hints = append(hints, "Still carrying traffic. If this persists, a fresh node/IP usually clears it.")

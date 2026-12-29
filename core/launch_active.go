@@ -215,6 +215,9 @@ func (s *Supervisor) restartChoice() *Launch {
 // current operator settings, then validate the replacement before allowing
 // workers to write selectors or report successful delivery.
 func (s *Supervisor) restartEngine(ctx context.Context) error {
+	if s.primaryExit.Is4() {
+		s.primaryBegan = time.Now()
+	}
 	link := s.linkGeneration.Load()
 	p := s.pending
 	if p == nil {
@@ -249,7 +252,7 @@ func (s *Supervisor) restartEngine(ctx context.Context) error {
 		_ = Stop()
 		return err
 	}
-	if p == nil {
+	if p == nil && !s.primaryExit.Is4() {
 		s.launch.Store(nil)
 		s.stateMu.Lock()
 		s.state.StartupMember, s.state.StartupSource, s.state.StartupElapsedMs = "", "", 0

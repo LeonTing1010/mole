@@ -34,11 +34,33 @@ type MasqueEndpointOptions struct {
 // EnableMasque runs last. Only previously proxied TUN decisions may enter
 // this selector. The probe routes do not follow it, even during a failure.
 func (c *SingboxConfig) EnableMasque(p MasqueCredentials) error {
+	return c.enableMasque(p, false)
+}
+
+// EnableMasquePrimary upgrades a REALITY-only configuration. Starting with
+// the small graph keeps all HY2 listeners, rate controls and probes out.
+func (c *SingboxConfig) EnableMasquePrimary(p MasqueCredentials) error {
+	return c.enableMasque(p, true)
+}
+
+func (c *SingboxConfig) enableMasque(p MasqueCredentials, primary bool) error {
 	ip, err := netip.ParseAddr(p.Server)
 	if err != nil || !ip.Is4() || !ip.IsGlobalUnicast() || p.Password == "" || strings.TrimSpace(p.Certificate) == "" {
 		return fmt.Errorf("invalid MASQUE server identity")
 	}
-	if len(c.Endpoints) != 0 || c.Route.Final != core.ProxySelectorTag || c.Experimental == nil || c.Experimental.CacheFile == nil || !slices.ContainsFunc(c.Outbounds, func(o OutboundConfig) bool { return o.Type == "selector" && o.Tag == core.ProxySelectorTag }) {
+	main := slices.IndexFunc(c.Outbounds, func(o OutboundConfig) bool { return o.Tag == core.ProxySelectorTag })
+	if len(c.Endpoints) != 0 || c.Route.Final != core.ProxySelectorTag || c.Experimental == nil || c.Experimental.CacheFile == nil || main < 0 {
+		return fmt.Errorf("invalid MASQUE routing configuration")
+	}
+	leg := &c.Outbounds[main]
+	if primary {
+		if leg.Type != "vless" || leg.TLS == nil || leg.TLS.Reality == nil || !leg.TLS.Reality.Enabled || leg.Server != p.Server ||
+			slices.ContainsFunc(c.Outbounds, func(o OutboundConfig) bool {
+				return o.Type == "hysteria2" || o.Type == "selector" || o.Tag == core.RealityLegTag
+			}) {
+			return fmt.Errorf("CONNECT-IP primary requires a matching REALITY-only configuration")
+		}
+	} else if leg.Type != "selector" {
 		return fmt.Errorf("MASQUE requires a dual-transport configuration")
 	}
 	tun := slices.IndexFunc(c.Inbounds, func(i InboundConfig) bool { return i.Type == "tun" && i.Tag == "tun-in" })
@@ -49,15 +71,48 @@ func (c *SingboxConfig) EnableMasque(p MasqueCredentials) error {
 	c.Inbounds[tun].Stack = ""
 	c.Inbounds[tun].Address = append(c.Inbounds[tun].Address, "fd78:6d6f:6c65::1/126")
 	c.Experimental.CacheFile.Path = core.MasqueCachePath()
-	c.Outbounds = append(c.Outbounds, OutboundConfig{Type: "selector", Tag: core.MasqueSelector, Default: core.ProxySelectorTag, Outbounds: []string{core.ProxySelectorTag, core.MasqueEndpoint}})
 	c.enableRelayDNS()
 	in, gates := MasqueGates(core.MasqueTargets())
 	c.Inbounds = append(c.Inbounds, in...)
 	if guard, ok := directIPv6Fallback(c.Route.Rules); ok {
 		gates = append(gates, guard)
 	}
-	c.Route.Rules = append(gates, masqueRules(c.Route.Rules)...)
+	if primary {
+		leg.Tag = core.RealityLegTag
+		c.Outbounds = append(c.Outbounds, OutboundConfig{Type: "selector", Tag: core.ProxySelectorTag, Default: core.RealityLegTag, Outbounds: []string{core.RealityLegTag, core.MasqueEndpoint}})
+		c.Route.Rules = append(gates, primaryRules(c.Route.Rules)...)
+	} else {
+		c.Outbounds = append(c.Outbounds, OutboundConfig{Type: "selector", Tag: core.MasqueSelector, Default: core.ProxySelectorTag, Outbounds: []string{core.ProxySelectorTag, core.MasqueEndpoint}})
+		c.Route.Rules = append(gates, masqueRules(c.Route.Rules)...)
+	}
 	return nil
+}
+
+// A proxy-bound FakeIP must resolve inside the selected tunnel. Leave
+// direct/block rules in place, including ones that precede explicit proxy
+// exceptions. Do not feed the resolver a request from its own transport.
+func primaryRules(original []RouteRule) []RouteRule {
+	var out []RouteRule
+	for _, r := range original {
+		if r.Outbound == core.ProxySelectorTag && (r.Action == "" || r.Action == "route") && (len(r.Inbound) == 0 || r.Invert || slices.Contains(r.Inbound, "tun-in")) {
+			resolve := r
+			resolve.Outbound, resolve.Action, resolve.Server = "", "resolve", "dns-remote"
+			out = append(out, resolve)
+		}
+		out = append(out, r)
+	}
+	return append(out, RouteRule{Inbound: []string{"tun-in"}, Action: "resolve", Server: "dns-remote"})
+}
+
+// This fixed HTTPS forwarder checks the actual primary selector, including
+// encrypted DNS, even when the alternate engine failed to start.
+func (c *SingboxConfig) AddPrimaryGate() {
+	const tag = "primary-exit"
+	c.Inbounds = append(c.Inbounds, InboundConfig{Type: "direct", Tag: tag, Network: "tcp", Listen: "127.0.0.1", ListenPort: core.RealityEgressPort, OverrideAddress: "one.one.one.one", OverridePort: 443})
+	c.Route.Rules = append([]RouteRule{
+		{Inbound: []string{tag}, Action: "resolve", Server: "dns-remote", Strategy: "ipv4_only"},
+		{Inbound: []string{tag}, Outbound: core.ProxySelectorTag},
+	}, c.Route.Rules...)
 }
 
 // Apps using HTTPDNS can bypass AAAA suppression. For an unmapped

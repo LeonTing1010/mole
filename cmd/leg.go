@@ -51,7 +51,11 @@ func runLeg(_ *cobra.Command, args []string) error {
 	case "both":
 		return fmt.Errorf("mixed routing has been removed; use \"mole leg auto\", \"mole leg reality\" or \"mole leg hy2\"")
 	case "adaptive":
-		if srv.StandbyURI() == "" || len(srv.Schedule().Rungs()) < 2 {
+		if masquePreference(*srv) == "primary" {
+			if _, err := srv.endpoints("reality"); err != nil {
+				return fmt.Errorf("CONNECT-IP primary requires a REALITY fallback")
+			}
+		} else if srv.StandbyURI() == "" || len(srv.Schedule().Rungs()) < 2 {
 			return fmt.Errorf("adaptive mode requires REALITY and a Hysteria2 bandwidth ladder")
 		}
 		want = utils.LegAdaptive
@@ -84,6 +88,10 @@ func runLeg(_ *cobra.Command, args []string) error {
 	}
 
 	if want == utils.LegAdaptive {
+		if masquePreference(*srv) == "primary" {
+			fmt.Println("CONNECT-IP primary selected for the next normal start.")
+			return nil
+		}
 		fmt.Println("Adaptive selection enabled. Combine with ceiling tune for selection at the next normal start.")
 		return nil
 	}
@@ -97,6 +105,10 @@ func runLeg(_ *cobra.Command, args []string) error {
 	}
 	if err := retireMasque(); err != nil {
 		return err
+	}
+	if liveMasquePrimary() {
+		fmt.Println("The current engine uses REALITY. The saved leg policy applies at the next normal start.")
+		return nil
 	}
 	clash := core.NewClashClient("127.0.0.1:9090")
 
@@ -146,7 +158,9 @@ func printLeg(srv *Server) {
 	case utils.LegAdaptive:
 		fmt.Println("Leg:     adaptive with automatic failover")
 		st, err := utils.ReadState()
-		if err != nil || st.Server != srv.Name || !utils.IsRunning(st.PID) || !st.AdaptiveLeg {
+		if err == nil && st.Server == srv.Name && utils.IsRunning(st.PID) && st.MasquePrimary {
+			printLaunch(st)
+		} else if err != nil || st.Server != srv.Name || !utils.IsRunning(st.PID) || !st.AdaptiveLeg {
 			fmt.Println("         Waiting for a compatible dual-transport supervisor to apply the mode.")
 		} else if utils.ReadCeilingSetting().Tune {
 			if st.StartupMember != "" {
@@ -169,7 +183,9 @@ func printLeg(srv *Server) {
 	clash := core.NewClashClient("127.0.0.1:9090")
 	if now, err := clash.Selection(core.ProxySelectorTag); err == nil {
 		label := "Live:"
-		if now == core.RealityLegTag {
+		if now == core.MasqueEndpoint {
+			fmt.Printf("%-10s CONNECT-IP (HTTP/3, UDP/8443)\n", label)
+		} else if now == core.RealityLegTag {
 			fmt.Printf("%-10s VLESS+REALITY (TCP/443)\n", label)
 		} else {
 			fmt.Printf("%-10s hysteria2 (UDP/443) via %s\n", label, now)
@@ -194,7 +210,11 @@ func printLeg(srv *Server) {
 
 func printLaunch(st *utils.State) {
 	if st.MasqueStatus != "" {
-		fmt.Printf("   CONNECT-IP %s\n", st.MasqueStatus)
+		mode := "hybrid"
+		if st.MasquePrimary {
+			mode = "primary"
+		}
+		fmt.Printf("   CONNECT-IP %s %s\n", mode, st.MasqueStatus)
 	}
 	if st.StartupMember == "" {
 		return

@@ -70,50 +70,62 @@ func TestMasqueFullPacket(t *testing.T) {
 // Why: successful throughput or one working family cannot qualify a relay.
 // A pin or link change between PUT and GET must also undo that write.
 func TestMasqueSelection(t *testing.T) {
-	for _, scenario := range []string{"good", "missing", "changed", "ambiguous", "refused", "stale"} {
-		t.Run(scenario, func(t *testing.T) {
-			var selected atomic.Value
-			selected.Store(ProxySelectorTag)
-			var moved atomic.Bool
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path != "/proxies/"+MasqueSelector {
-					t.Error(r.URL.Path)
-				}
-				if r.Method == "PUT" {
-					var b struct{ Name string }
-					if err := json.NewDecoder(r.Body).Decode(&b); err != nil {
-						t.Error(err)
+	for _, primary := range []bool{false, true} {
+		selector, fallback := MasqueSelector, ProxySelectorTag
+		if primary {
+			selector, fallback = ProxySelectorTag, RealityLegTag
+		}
+		for _, scenario := range []string{"good", "missing", "changed", "ambiguous", "refused", "stale"} {
+			t.Run(selector+"/"+scenario, func(t *testing.T) {
+				var selected atomic.Value
+				selected.Store(fallback)
+				var moved atomic.Bool
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path != "/proxies/"+selector {
+						t.Error(r.URL.Path)
 					}
-					if scenario != "refused" {
-						selected.Store(b.Name)
-					}
-					if b.Name == MasqueEndpoint {
-						if scenario == "changed" {
-							moved.Store(true)
+					if r.Method == "PUT" {
+						var b struct{ Name string }
+						if err := json.NewDecoder(r.Body).Decode(&b); err != nil {
+							t.Error(err)
 						}
-						if scenario == "ambiguous" {
-							w.WriteHeader(500)
-							return
+						if scenario != "refused" {
+							selected.Store(b.Name)
 						}
+						if b.Name == MasqueEndpoint {
+							if scenario == "changed" {
+								moved.Store(true)
+							}
+							if scenario == "ambiguous" {
+								w.WriteHeader(500)
+								return
+							}
+						}
+						w.WriteHeader(204)
+						return
 					}
-					w.WriteHeader(204)
-					return
+					json.NewEncoder(w).Encode(map[string]any{"now": selected.Load()})
+				}))
+				defer srv.Close()
+				s := &Supervisor{clash: NewClashClient(srv.Listener.Addr().String()), state: &utils.State{}}
+				if primary {
+					s.primaryExit = netip.MustParseAddr("192.0.2.1")
 				}
-				json.NewEncoder(w).Encode(map[string]any{"now": selected.Load()})
-			}))
-			defer srv.Close()
-			s := &Supervisor{clash: NewClashClient(srv.Listener.Addr().String()), state: &utils.State{}}
-			proof := MasqueProof{IPv4: 1, IPv6: 1, UDP4: 1, UDP6: 1}
-			if scenario == "missing" {
-				proof.UDP6 = 0
-			}
-			if err := s.confirmMasque(t.Context(), proof, func() bool { return scenario != "stale" && !moved.Load() }); err != nil {
-				t.Fatal(err)
-			}
-			if (selected.Load() == MasqueEndpoint) != (scenario == "good") || (s.state.MasqueStatus == "active") != (scenario == "good") {
-				t.Fatal(selected.Load(), s.state.MasqueStatus)
-			}
-		})
+				proof := MasqueProof{IPv4: 1, IPv6: 1, UDP4: 1, UDP6: 1}
+				if scenario == "missing" {
+					proof.UDP6 = 0
+				}
+				if err := s.confirmMasque(t.Context(), proof, func() bool { return scenario != "stale" && !moved.Load() }); err != nil {
+					t.Fatal(err)
+				}
+				if scenario != "good" && selected.Load() != fallback {
+					t.Fatal("wrong rollback", selected.Load())
+				}
+				if (selected.Load() == MasqueEndpoint) != (scenario == "good") || (s.state.MasqueStatus == "active") != (scenario == "good") {
+					t.Fatal(selected.Load(), s.state.MasqueStatus)
+				}
+			})
+		}
 	}
 }
 
@@ -175,5 +187,119 @@ func TestMasqueEngineFailureUsesStandardOnce(t *testing.T) {
 				t.Fatal("reused beta after recovery")
 			}
 		})
+	}
+}
+
+// Why: the four endpoint tests bypass the application selector and DNS.
+// A failed real request must be retried on the verified fallback. Never
+// publish a success from the previous uplink or a failed rollback.
+func TestMasquePrimaryDelivery(t *testing.T) {
+	for _, scenario := range []string{"healthy", "dns", "both", "refused", "stale", "pinned", "stable"} {
+		t.Run(scenario, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			if err := utils.WriteLeg(utils.LegAdaptive); err != nil {
+				t.Fatal(err)
+			}
+			var member atomic.Value
+			member.Store(MasqueEndpoint)
+			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/proxies/"+ProxySelectorTag {
+					t.Error(r.URL.Path)
+				}
+				if r.Method == "PUT" {
+					var b struct{ Name string }
+					if err := json.NewDecoder(r.Body).Decode(&b); err != nil || b.Name != RealityLegTag {
+						t.Error("unexpected fallback", b.Name)
+					}
+					if scenario != "refused" {
+						member.Store(b.Name)
+					}
+					w.WriteHeader(204)
+					return
+				}
+				json.NewEncoder(w).Encode(map[string]any{"now": member.Load()})
+			}))
+			defer api.Close()
+			s := NewSupervisor("", "fixture", SupervisorOpts{Masque: &MasquePlan{}, PrimaryExit: netip.MustParseAddr("192.0.2.1"), PrimaryBegan: time.Now().Add(-time.Second), ClashAddr: api.Listener.Addr().String()})
+			s.recordMasque("active")
+			if scenario == "stable" {
+				s.masque = nil
+				s.recordMasque("standard-engine")
+			}
+			if scenario != "stable" && !s.masqueEnabled() {
+				t.Fatal("required HY2 scheduler")
+			}
+			calls := 0
+			err := s.checkPrimary(t.Context(), func() bool { return scenario != "stale" || calls == 0 }, func() time.Duration {
+				calls++
+				if calls > 2 {
+					t.Fatal("unbounded exit verification")
+				}
+				if calls == 1 && scenario == "pinned" {
+					if e := utils.WriteLeg(utils.LegReality); e != nil {
+						t.Fatal(e)
+					}
+				}
+				if scenario == "both" || calls == 1 && (scenario == "dns" || scenario == "refused") {
+					return 0
+				}
+				return 20 * time.Millisecond
+			})
+			st := s.snapshot()
+			if !st.MasquePrimary {
+				t.Fatal("lost startup mode")
+			}
+			if err == nil && (st.StartupElapsedMs < 1000 || st.PathRechecking || st.LastProbeVerdict != utils.ProbeAlive) {
+				t.Fatal("missing startup proof")
+			}
+			if err != nil && st.StartupElapsedMs != 0 {
+				t.Fatal("failed path has a startup time")
+			}
+			switch scenario {
+			case "healthy":
+				if err != nil || st.StartupMember != MasqueEndpoint || calls != 1 {
+					t.Fatal("healthy path rejected", err)
+				}
+			case "dns", "pinned":
+				if err != nil || st.StartupMember != RealityLegTag || calls != 2 || member.Load() != RealityLegTag || st.MasqueStatus != "fallback" {
+					t.Fatal("unproved fallback", err)
+				}
+			case "stable":
+				if err != nil || st.StartupMember != RealityLegTag || calls != 1 || st.MasqueStatus != "standard-engine" {
+					t.Fatal("unproved stable recovery", err)
+				}
+			default:
+				if err == nil || st.StartupMember != "" || !st.LastKeepaliveAt.IsZero() {
+					t.Fatal("published failed or obsolete route")
+				}
+			}
+		})
+	}
+}
+
+// Why: one lost request should not retire a working main route. Repeated
+// HTTPS failures must count even when the tunnel's UDP echo is healthy.
+func TestMasquePrimaryHealth(t *testing.T) {
+	st := &utils.State{MasquePrimary: true, MasqueStatus: "active", ConsecutiveFails: 1}
+	if primaryDeliveryFailed(st) {
+		t.Fatal("single miss")
+	}
+	st.ConsecutiveFails++
+	if !primaryDeliveryFailed(st) {
+		t.Fatal("missed application failure")
+	}
+	st.LinkBad = true
+	if primaryDeliveryFailed(st) {
+		t.Fatal("convicted transport on bad local link")
+	}
+	st.LinkBad = false
+	st.ConsecutiveFails = 0
+	st.KeepaliveFails = utils.KeepaliveFailThreshold
+	if !primaryDeliveryFailed(st) {
+		t.Fatal("missed stuck path")
+	}
+	st.MasquePrimary = false
+	if primaryDeliveryFailed(st) {
+		t.Fatal("changed optional relay policy")
 	}
 }

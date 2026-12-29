@@ -18,11 +18,13 @@ import (
 
 func init() {
 	rootCmd.AddCommand(&cobra.Command{
-		Use: "masque [status|check|enroll|on|off]", Short: "Verify and enable CONNECT-IP for adaptive routing",
+		Use: "masque [status|check|enroll|on|primary|hybrid|off]", Short: "Verify and enable CONNECT-IP for adaptive routing",
 		Long: `enroll reads the new node's client JSON from stdin and verifies it before saving.
-check and on use a temporary, unprivileged engine for two fixed HTTPS exits and
+check, on, primary and hybrid use a temporary, unprivileged engine for two fixed HTTPS exits and
 two UDP echoes. Only synthetic requests leave the machine. These checks leave TUN and system DNS alone.
-Activation requires an adaptive start. off retires the relay without reconnecting.
+primary selects CONNECT-IP for proxied traffic with REALITY fallback and no HY2.
+hybrid retains the stream transports and uses CONNECT-IP for eligible packets.
+Both apply at the next normal adaptive start. off retires CONNECT-IP immediately.
 The next start after off uses the standard engine.`,
 		Args: cobra.MaximumNArgs(1), RunE: runMasque,
 	})
@@ -33,7 +35,12 @@ func retireMasque() error {
 	if err != nil || st.MasqueStatus != "active" || !utils.IsRunning(st.PID) {
 		return nil
 	}
-	return core.NewClashClient("127.0.0.1:9090").FollowPrimary()
+	return core.NewClashClient("127.0.0.1:9090").RetireMasque(st.MasquePrimary)
+}
+
+func liveMasquePrimary() bool {
+	st, err := utils.ReadState()
+	return err == nil && st.MasquePrimary && utils.IsRunning(st.PID)
 }
 
 func runMasque(cmd *cobra.Command, args []string) error {
@@ -69,16 +76,29 @@ func runMasque(cmd *cobra.Command, args []string) error {
 			return err
 		}
 		_, err = core.QualifiedMasqueEngine()
-		fmt.Printf("CONNECT-IP enabled=%t engine_verified=%t adaptive=%t\n", p.enabled(), err == nil, utils.ReadLegMode() == utils.LegAdaptive)
+		fmt.Printf("CONNECT-IP enabled=%t engine_verified=%t adaptive=%t preference=%s\n", p.enabled(), err == nil, utils.ReadLegMode() == utils.LegAdaptive, p.mode())
 		if st, e := utils.ReadState(); e == nil && st.Server == s.Name && st.MasqueStatus != "" && utils.IsRunning(st.PID) {
-			fmt.Println("Live", st.MasqueStatus)
+			mode := "hybrid"
+			selector := core.MasqueSelector
+			if st.MasquePrimary {
+				mode, selector = "primary", core.ProxySelectorTag
+			}
+			live := st.MasqueStatus
+			if member, e := core.NewClashClient("127.0.0.1:9090").Selection(selector); e == nil && live == "active" && member != core.MasqueEndpoint {
+				live = "fallback"
+			}
+			fmt.Println("Live", mode, live)
 		} else {
 			fmt.Println("Live inactive")
 		}
 		return err
-	case "check", "enroll", "on":
+	case "primary":
+		if _, err = s.endpoints("reality"); err != nil {
+			return fmt.Errorf("CONNECT-IP primary requires a REALITY fallback")
+		}
+	case "check", "enroll", "on", "hybrid":
 	default:
-		return fmt.Errorf("expected status, check, enroll, on or off")
+		return fmt.Errorf("expected status, check, enroll, on, primary, hybrid or off")
 	}
 	var p *masqueProfile
 	if action == "enroll" {
@@ -114,10 +134,18 @@ func runMasque(cmd *cobra.Command, args []string) error {
 			return err
 		}
 	}
-	if err = p.enable(); err != nil {
+	if action == "primary" || action == "hybrid" {
+		err = p.setMode(action)
+	} else {
+		err = p.enable()
+	}
+	if err != nil {
 		return err
 	}
-	fmt.Println("CONNECT-IP verified. Enabled at the next normal adaptive start.")
+	fmt.Printf("CONNECT-IP verified. %s mode at the next normal adaptive start.\n", p.mode())
+	if utils.ReadLegMode() != utils.LegAdaptive {
+		fmt.Println("Manual leg policy retained. Use mole leg adaptive to activate the preference.")
+	}
 	return nil
 }
 
