@@ -234,9 +234,16 @@ func saveStartupConfig(paths startupPaths, path string, check func(string) error
 	if err != nil {
 		return fmt.Errorf("build config: %w", err)
 	}
-	if utils.ReadCeilingSetting().Tune {
+	setting, mode := utils.ReadCeilingSetting(), utils.ReadLegMode()
+	if setting.Tune {
 		cfg.EnableStartupTune()
 		cfg.EnableInteractive(paths.webTag)
+	}
+	if paths.launch != nil && (mode != utils.LegAdaptive || !setting.Tune || paths.launch.Limit != setting.Down || paths.launch.Split && !utils.InteractiveEnabled()) {
+		return fmt.Errorf("startup preferences changed during calibration")
+	}
+	if err := cfg.SetInitialRoute(mode, setting.Down, paths.webTag, paths.launch); err != nil {
+		return err
 	}
 	if err := config.Validate(cfg); err != nil {
 		return fmt.Errorf("config validation failed: %w", err)

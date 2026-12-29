@@ -72,3 +72,80 @@ func TestInteractiveStartup(t *testing.T) {
 		t.Fatal("off", err)
 	}
 }
+
+// Why: first traffic has to follow the measured member before the supervisor
+// can issue a single API call. A numeric pin still gets the original ladder.
+func TestFirstFlowLaunchConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name, leg, main, web, probe string
+		split, tcp                  bool
+	}{
+		{"fixed", utils.LegHy2, "proxy-bw-200", "", "proxy-bw-200", false, false},
+		{"shared", utils.LegAdaptive, "proxy-bw-100-native", "proxy", "proxy-bw-100-native", false, false},
+		{"independent", utils.LegAdaptive, "proxy-bw-100-native-web", "web-test", "proxy-bw-100-native-web", true, false},
+		{"tcp", utils.LegAdaptive, core.RealityLegTag, "proxy", "proxy-bw-100-native", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine := testStartupHome(t)
+			srv := testDualNode()
+			srv.DownMbps = 150
+			srv.UpMbps = 20
+			srv.PeakDownMbps = 600
+			srv.PeakUpMbps = 400
+			tune := tc.leg == utils.LegAdaptive
+			if err := utils.WriteCeilingSetting(utils.CeilingSetting{Down: 200, Tune: tune}); err != nil {
+				t.Fatal(err)
+			}
+			if err := utils.WriteLeg(tc.leg); err != nil {
+				t.Fatal(err)
+			}
+			if err := utils.SetInteractive(true); err != nil {
+				t.Fatal(err)
+			}
+			p := startupPaths{hy2: nodeEndpoint{uri: srv.URI()}, reality: nodeEndpoint{uri: srv.StandbyURI()}}
+			if tune {
+				p.webTag = "web-test"
+				p.launch = &core.Launch{Limit: 200, Down: 100, HY2: !tc.tcp, Split: tc.split}
+			}
+			path := filepath.Join(utils.MoleDir(), "test.json")
+			check := func(string) error { return nil }
+			if engine {
+				check = core.PreflightEngine
+			}
+			if err := saveStartupConfig(p, path, check); err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var cfg config.SingboxConfig
+			if err := json.Unmarshal(data, &cfg); err != nil {
+				t.Fatal(err)
+			}
+			by := map[string]config.OutboundConfig{}
+			for _, o := range cfg.Outbounds {
+				by[o.Tag] = o
+			}
+			if by["proxy"].Default != tc.main || by[core.WebSelector].Default != tc.web || by[core.Hy2ProbeSelectorTag].Default != tc.probe {
+				t.Fatalf("unexpected launch: main %s web %s probe %s", by["proxy"].Default, by[core.WebSelector].Default, by[core.Hy2ProbeSelectorTag].Default)
+			}
+			if tune {
+				got := by[tc.probe]
+				want := 100
+				if tc.split {
+					want -= core.WebDown
+				}
+				if got.DownMbps != want || got.UpMbps != 0 || got.TLS == nil || got.Password != srv.Password || core.BandwidthRungMbps(tc.probe) != 100 || core.SplitMember(tc.probe) != tc.split {
+					t.Fatal("bad rate, identity or tag")
+				}
+				if by["proxy-bw-200"].UpMbps != 26 {
+					t.Fatal("numeric pin mutated")
+				}
+				if tc.split && (by[tc.web].UpMbps != 0 || by[tc.web].DownMbps+got.DownMbps != 100) {
+					t.Fatal("web budget")
+				}
+			}
+		})
+	}
+}

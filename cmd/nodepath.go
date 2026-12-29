@@ -88,6 +88,7 @@ func firstReachable[T any](parent context.Context, candidates []T, check func(co
 }
 
 type startupPaths struct {
+	launch       *core.Launch
 	webTag       string
 	hy2, reality nodeEndpoint
 }

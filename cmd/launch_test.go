@@ -1,0 +1,237 @@
+package cmd
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/LeonTing1010/mole/config"
+	"github.com/LeonTing1010/mole/core"
+	"github.com/LeonTing1010/mole/utils"
+)
+
+// Why: a regional rate or a prior incarnation of a node must not become a
+// credential for starting on a congested path. Warm starts cost no bulk.
+func TestLaunchReuse(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	s := core.BandwidthSchedule{OffDown: 150, PeakDown: 600}
+	paths := startupPaths{hy2: nodeEndpoint{uri: "first-identity"}, reality: nodeEndpoint{uri: "second-identity"}, webTag: "web-a"}
+	key := paths.launchKey("inst", "private-network", 200)
+	paths.webTag = "web-b"
+	if key == "" || paths.launchKey("inst", "private-network", 200) != key ||
+		paths.launchKey("inst", "", 200) != "" || paths.launchKey("inst2", "private-network", 200) == key ||
+		paths.launchKey("inst", "different-network", 200) == key || paths.launchKey("inst", "private-network", 150) == key {
+		t.Fatal("unsafe cache scope")
+	}
+	paths.hy2.uri = "new-endpoint"
+	if paths.launchKey("inst", "private-network", 200) == key {
+		t.Fatal("endpoint changed")
+	}
+	paths.hy2.uri = "first-identity"
+	paths.webTag = ""
+	if paths.launchKey("inst", "private-network", 200) == key {
+		t.Fatal("interactive changed")
+	}
+	now := time.Now()
+	r := utils.StartupProfile{Key: key, Measured: now.Add(-time.Minute), Down: 100, Idle: 100 * time.Millisecond, Loaded: 113 * time.Millisecond, Delivery: 93, Goodput: 80, Split: false}
+	if err := utils.WriteStartupProfile(r); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(utils.MoleDir(), "startup-path.json")
+	data, err := os.ReadFile(file)
+	if err != nil || strings.Contains(string(data), "identity") || strings.Contains(string(data), "private-network") {
+		t.Fatal("stored raw identity")
+	}
+	if info, err := os.Stat(file); err != nil || info.Mode().Perm() != 0600 {
+		t.Fatal("profile permissions")
+	}
+	got := utils.ReadStartupProfile()
+	if got.Key != key || !got.Measured.Equal(r.Measured) || got.Down != r.Down {
+		t.Fatal("lost measurement")
+	}
+	for _, tc := range []struct {
+		name string
+		edit func(*utils.StartupProfile)
+		idle time.Duration
+		hit  bool
+	}{
+		{"fresh", func(*utils.StartupProfile) {}, 110 * time.Millisecond, true},
+		{"no RTT", func(*utils.StartupProfile) {}, 0, false},
+		{"changed RTT", func(*utils.StartupProfile) {}, 170 * time.Millisecond, false},
+		{"wrong link", func(p *utils.StartupProfile) { p.Key = "other" }, 100 * time.Millisecond, false},
+		{"stale", func(p *utils.StartupProfile) { p.Measured = now.Add(-time.Hour) }, 100 * time.Millisecond, false},
+		{"future", func(p *utils.StartupProfile) { p.Measured = now.Add(time.Minute) }, 100 * time.Millisecond, false},
+		{"no evidence", func(p *utils.StartupProfile) { p.Loaded = 0 }, 100 * time.Millisecond, false},
+		{"beyond limit", func(p *utils.StartupProfile) { p.Down = 300 }, 100 * time.Millisecond, false},
+		{"unknown rung", func(p *utils.StartupProfile) { p.Down = 98 }, 100 * time.Millisecond, false},
+		{"web without paired evidence", func(p *utils.StartupProfile) { p.Split = true }, 100 * time.Millisecond, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			x := got
+			tc.edit(&x)
+			calls := 0
+			p := pickLaunch(context.Background(), s, 200, true, key, x, func(down int, split bool) time.Duration {
+				if down != 100 || split {
+					t.Fatal("wrong warm path")
+				}
+				return tc.idle
+			}, func(down int, split bool) core.LaunchSample {
+				calls++
+				return core.LaunchSample{Idle: 95 * time.Millisecond, Loaded: 120 * time.Millisecond, Delivery: 185, Goodput: 151}
+			})
+			if !p.HY2 || p.Split || p.Limit != 200 {
+				t.Fatal(p)
+			}
+			if tc.hit && (p.Down != 100 || calls != 0 || p.Source != "cached" || p.Proof.Key != "") {
+				t.Fatalf("expected unchanged cache, got %+v", p)
+			}
+			if !tc.hit && (p.Down != 200 || calls != 1 || p.Source != "measured" || p.Proof.Key != key) {
+				t.Fatalf("expected new evidence, got %+v", p)
+			}
+		})
+	}
+}
+
+// Why: never write a profile from timeouts, concurrent sweeps or a broken
+// keeper. Without a reusable path key, a measurement is for this launch only.
+func TestLaunchNoCache(t *testing.T) {
+	s := core.BandwidthSchedule{OffDown: 150, PeakDown: 600}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	noWarm := func(int, bool) time.Duration { t.Fatal("unexpected access"); return 0 }
+	for _, tc := range []struct {
+		ctx         context.Context
+		key         string
+		sample      core.LaunchSample
+		down, calls int
+	}{
+		{ctx, "path", core.LaunchSample{}, 20, 0},
+		{context.Background(), "path", core.LaunchSample{}, 20, 1},
+		{context.Background(), "", core.LaunchSample{Idle: 100 * time.Millisecond, Loaded: 135 * time.Millisecond, Delivery: 193, Goodput: 160}, 200, 1},
+	} {
+		n := 0
+		p := pickLaunch(tc.ctx, s, 200, true, tc.key, utils.StartupProfile{}, noWarm, func(int, bool) core.LaunchSample { n++; return tc.sample })
+		if p.Down != tc.down || p.Proof.Key != "" || n != tc.calls {
+			t.Fatal(p, n)
+		}
+	}
+}
+
+// Why: probes must not borrow the live selector, open a proxy or create a
+// production TCP mux session before pacing is installed.
+func TestLaunchSidecar(t *testing.T) {
+	if !testStartupHome(t) {
+		t.Skip("sing-box unavailable")
+	}
+	if _, err := utils.DefaultPhysicalInterface(); err != nil {
+		t.Skip("no physical interface")
+	}
+	srv := testDualNode()
+	srv.DownMbps = 150
+	srv.PeakDownMbps = 600
+	identity, err := newServerIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	paths := startupPaths{hy2: nodeEndpoint{uri: srv.URI()}, reality: nodeEndpoint{uri: srv.StandbyURI()}, webTag: "web-launch"}
+	if p, err := newLaunchProbe(context.Background(), srv, paths, 200); err == nil {
+		p.Close()
+		t.Fatal("accepted unpinned HY2")
+	}
+	srv.TLSCertPEM, srv.SNI = identity.CertPEM, identity.SNI
+	paths.hy2.uri = srv.URI()
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	p, err := newLaunchProbe(ctx, srv, paths, 200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, pid := p.dir, p.cmd.Process.Pid
+	defer func() {
+		p.Close()
+		if _, err := os.Stat(dir); !os.IsNotExist(err) || utils.IsAlive(pid) {
+			t.Error("probe leaked process or staging files")
+		}
+	}()
+	data, err := os.ReadFile(filepath.Join(dir, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg config.SingboxConfig
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]config.OutboundConfig{}
+	for _, out := range cfg.Outbounds {
+		if out.Multiplex != nil || out.Type == "selector" || out.Type == "direct" || out.TLS == nil || out.TLS.Insecure || out.Server != "127.0.0.1" {
+			t.Fatal("unqualified sidecar outbound", out.Tag)
+		}
+		if out.Type == "hysteria2" && (out.UpMbps != 0 || len(out.TLS.Certificate) == 0 || out.DownMbps > 200) {
+			t.Fatal("unbounded trial")
+		}
+		seen[out.Tag] = out
+	}
+	for _, in := range cfg.Inbounds {
+		if in.Type != "direct" || in.Listen != "127.0.0.1" || in.ListenPort <= 0 || in.OverrideAddress == "" || in.OverridePort == 0 {
+			t.Fatal("probe not pinned", in.Tag)
+		}
+	}
+	if seen[core.NativeMember(200, false)].DownMbps != 200 || seen[core.NativeMember(200, true)].DownMbps != 180 || seen[paths.webTag].DownMbps != 20 || seen[core.RealityRateLegTag].Type != "vless" {
+		t.Fatal("missing candidate or non-mux TCP")
+	}
+	for _, tag := range []string{core.NativeMember(200, false), core.RealityRateLegTag} {
+		if len(p.paths[tag]) != 1 || len(p.paths[tag][0].egress) != len(core.LegEgressTargets()) || p.paths[tag][0].tuningPort <= 0 {
+			t.Fatal("incomplete gate", tag)
+		}
+	}
+}
+
+// Why: reachability of an unauthenticated UDP port cannot prove delivery.
+// A dark backup must not hold up a healthy main path. A clearly slower HY2
+// exit should not win on the strength of a saved user preference.
+func TestLaunchTransport(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		h, r int
+		want bool
+	}{
+		{"healthy main", 340, 380, true}, {"dead backup", 300, 0, true}, {"sole TCP", 0, 350, false},
+		{"TCP much faster", 850, 350, false}, {"neither", 0, 0, false}, {"slow sole exit", 1300, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := preferLaunchHY2(time.Duration(tc.h)*time.Millisecond, time.Duration(tc.r)*time.Millisecond)
+			if got != tc.want {
+				t.Fatal(got)
+			}
+		})
+	}
+}
+
+func TestLaunchEligibility(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	srv := testDualNode()
+	srv.DownMbps, srv.PeakDownMbps = 150, 600
+	paths := startupPaths{hy2: nodeEndpoint{uri: srv.URI()}, reality: nodeEndpoint{uri: srv.StandbyURI()}}
+	for _, tc := range []struct {
+		leg         string
+		tune        bool
+		limit, want int
+	}{
+		{utils.LegAdaptive, true, 200, 200}, {utils.LegAdaptive, true, 230, 0}, {utils.LegAdaptive, false, 200, 0},
+		{utils.LegHy2, true, 200, 0}, {utils.LegReality, true, 200, 0},
+	} {
+		if err := utils.WriteLeg(tc.leg); err != nil {
+			t.Fatal(err)
+		}
+		if err := utils.WriteCeilingSetting(utils.CeilingSetting{Down: tc.limit, Tune: tc.tune}); err != nil {
+			t.Fatal(err)
+		}
+		if got := paths.launchLimit(srv.Schedule()); got != tc.want {
+			t.Fatal(tc, got)
+		}
+	}
+}

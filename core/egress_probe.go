@@ -50,3 +50,11 @@ func LegEgressProbe(keeperPort, timeoutMs int) (time.Duration, error) {
 		return probeEgressTarget(ctx, keeperPort, target, timeout)
 	})
 }
+
+// StartupEgress uses the same fixed, authenticated destinations as the
+// production gate, but the isolated engine owns ephemeral loopback ports.
+func StartupEgress(ctx context.Context, targets []LegEgressTarget) (time.Duration, error) {
+	return raceEgress(ctx, targets, func(ctx context.Context, t LegEgressTarget) (time.Duration, error) {
+		return probeEgressTarget(ctx, LegGatePort, t, 3*time.Second)
+	})
+}

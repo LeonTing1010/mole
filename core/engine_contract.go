@@ -32,17 +32,13 @@ func engineEnv() []string {
 func checkEngineConfig(engine, path string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, engine, "version").Output()
-	if err != nil {
-		return fmt.Errorf("read sing-box version: %w", err)
-	}
-	if err := validateEngineVersion(string(out)); err != nil {
+	if err := checkEngineVersion(ctx, engine); err != nil {
 		return err
 	}
 	cmd := exec.CommandContext(ctx, engine, "check", "-c", path)
 	cmd.Env = engineEnv()
 	// Bound the diagnostic returned to the foreground or daemon log.
-	out, err = cmd.CombinedOutput()
+	out, err := cmd.CombinedOutput()
 	if err != nil {
 		detail := strings.TrimSpace(string(out))
 		if len(detail) > 1200 {
@@ -60,4 +56,22 @@ func PreflightEngine(configPath string) error {
 		return err
 	}
 	return checkEngineConfig(path, configPath)
+}
+
+func checkEngineVersion(ctx context.Context, engine string) error {
+	out, err := exec.CommandContext(ctx, engine, "version").Output()
+	if err != nil {
+		return fmt.Errorf("read sing-box version: %w", err)
+	}
+	return validateEngineVersion(string(out))
+}
+
+// QualifiedEngine resolves the same executable as Start for a disposable
+// startup probe, before credentials or network traffic reach that process.
+func QualifiedEngine(ctx context.Context) (string, error) {
+	path, err := findSingbox()
+	if err != nil {
+		return "", err
+	}
+	return path, checkEngineVersion(ctx, path)
 }

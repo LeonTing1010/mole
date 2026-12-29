@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/LeonTing1010/mole/config"
+	"github.com/LeonTing1010/mole/core"
 	"github.com/LeonTing1010/mole/utils"
 )
 
@@ -37,6 +38,7 @@ type protocolProbe struct {
 type verificationPath struct {
 	nodeEndpoint
 	port, tuningPort int
+	egress           []core.LegEgressTarget
 }
 
 // The qualified engine logs this after its listeners have started.
@@ -62,13 +64,48 @@ func (s *verificationStartup) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+type probeTarget struct {
+	group          string
+	endpoint       nodeEndpoint
+	out            config.OutboundConfig
+	keeper, egress bool
+}
+
 func newProtocolProbe(parent context.Context, srv Server) (*protocolProbe, error) {
+	bin, err := exec.LookPath("sing-box")
+	if err != nil {
+		return nil, fmt.Errorf("protocol verification requires sing-box: %w", err)
+	}
+	var targets []probeTarget
+	h, r := wantsLegs(srv)
+	for _, leg := range []string{"hy2", "reality"} {
+		if (leg == "hy2" && !h) || (leg == "reality" && !r) {
+			continue
+		}
+		endpoints, err := srv.endpoints(leg)
+		if err != nil {
+			return nil, err
+		}
+		for i, endpoint := range endpoints {
+			out, err := config.ParseOutbound(endpoint.uri)
+			if err != nil {
+				return nil, fmt.Errorf("invalid %s identity", leg)
+			}
+			tag := fmt.Sprintf("%s-%d", leg, i)
+			out.Tag = "verify-" + tag
+			targets = append(targets, probeTarget{group: leg, endpoint: endpoint, out: *out, keeper: leg == "reality"})
+		}
+	}
+	return newProbeEngine(parent, srv, bin, targets)
+}
+
+func newProbeEngine(parent context.Context, srv Server, bin string, targets []probeTarget) (*protocolProbe, error) {
 	// The helper binds its own ports after we release the reservations.
 	// Retry a collision in that hand-off with a fresh set of ports.
 	var err error
 	for range 3 {
 		var probe *protocolProbe
-		probe, err = startProtocolProbe(parent, srv)
+		probe, err = startProtocolProbe(parent, srv, bin, targets)
 		if !errors.Is(err, syscall.EADDRINUSE) || parent.Err() != nil {
 			return probe, err
 		}
@@ -76,11 +113,7 @@ func newProtocolProbe(parent context.Context, srv Server) (*protocolProbe, error
 	return nil, err
 }
 
-func startProtocolProbe(parent context.Context, srv Server) (*protocolProbe, error) {
-	bin, err := exec.LookPath("sing-box")
-	if err != nil {
-		return nil, fmt.Errorf("protocol verification requires sing-box: %w", err)
-	}
+func startProtocolProbe(parent context.Context, srv Server, bin string, targets []probeTarget) (*protocolProbe, error) {
 	ifi, err := utils.DefaultPhysicalInterface()
 	if err != nil {
 		return nil, err
@@ -115,36 +148,33 @@ func startProtocolProbe(parent context.Context, srv Server) (*protocolProbe, err
 		rules = append(rules, map[string]any{"inbound": []string{tag}, "action": "route", "outbound": outbound})
 		return port, nil
 	}
-	h, r := wantsLegs(srv)
-	for _, leg := range []string{"hy2", "reality"} {
-		if (leg == "hy2" && !h) || (leg == "reality" && !r) {
-			continue
-		}
-		endpoints, err := srv.endpoints(leg)
-		if err != nil {
-			return nil, err
-		}
-		for i, endpoint := range endpoints {
-			out, err := config.ParseOutbound(endpoint.uri)
-			if err != nil {
-				return nil, fmt.Errorf("invalid %s identity", leg)
-			}
-			tag := fmt.Sprintf("%s-%d", leg, i)
-			out.Tag = "verify-" + tag
-			outbounds = append(outbounds, out)
-			path := verificationPath{nodeEndpoint: endpoint}
-			path.port, err = forward(tag, out.Tag, "cloudflare.com", 443)
-			if err != nil {
-				return nil, err
-			}
-			if leg == "reality" {
-				path.tuningPort, err = forward("tuning-"+tag, out.Tag, "127.0.0.1", 8098)
+	for i, t := range targets {
+		tag := fmt.Sprintf("trial-%d", i)
+		outbounds = append(outbounds, t.out)
+		path := verificationPath{nodeEndpoint: t.endpoint}
+		if t.egress {
+			path.egress = core.LegEgressTargets()
+			for j := range path.egress {
+				target := &path.egress[j]
+				port, err := forward(fmt.Sprintf("%s-exit-%d", tag, j), t.out.Tag, target.Host, 443)
 				if err != nil {
 					return nil, err
 				}
+				target.Hy2Port, target.RealityPort = port, port
 			}
-			p.paths[leg] = append(p.paths[leg], path)
+		} else if t.group == "hy2" || t.group == "reality" {
+			path.port, err = forward(tag, t.out.Tag, "cloudflare.com", 443)
+			if err != nil {
+				return nil, err
+			}
 		}
+		if t.keeper {
+			path.tuningPort, err = forward("tuning-"+tag, t.out.Tag, "127.0.0.1", core.BrutalKeeperPort)
+			if err != nil {
+				return nil, err
+			}
+		}
+		p.paths[t.group] = append(p.paths[t.group], path)
 	}
 	data, err := json.Marshal(map[string]any{"log": map[string]any{"level": "info"}, "inbounds": inbounds, "outbounds": outbounds, "route": map[string]any{"rules": rules, "default_interface": ifi.Name}})
 	if err != nil {

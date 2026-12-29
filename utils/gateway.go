@@ -15,7 +15,11 @@ import (
 // 192.168.1.1, a phone hotspot is 192.168.43.1, and the 2026-08-17 session
 // spent its first measurements pinging the wrong one.
 func DefaultGateway() (gateway, ifname string, err error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	return DefaultGatewayContext(context.Background())
+}
+
+func DefaultGatewayContext(parent context.Context) (gateway, ifname string, err error) {
+	ctx, cancel := context.WithTimeout(parent, 3*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, "/sbin/route", "-n", "get", "default").Output()
 	if ctx.Err() != nil {

@@ -298,18 +298,9 @@ func realityNetworkKey(parent context.Context, phy string) string {
 	}
 	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "/usr/sbin/arp", "-n", "-i", ifname, gateway).Output()
-	if err != nil {
+	mac := gatewayAddress(ctx, gateway, ifname)
+	if mac == "" {
 		return ""
 	}
-	_, address, ok := strings.Cut(string(out), " at ")
-	fields := strings.Fields(address)
-	if !ok || len(fields) == 0 {
-		return ""
-	}
-	mac, err := net.ParseMAC(fields[0])
-	if err != nil {
-		return ""
-	}
-	return ifname + "/" + mac.String() + "/" + wifiLinkSignature(phy)
+	return ifname + "/" + mac + "/" + wifiLinkSignature(phy)
 }

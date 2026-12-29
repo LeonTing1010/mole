@@ -40,6 +40,13 @@ func parseMember(tag string) (int, int) {
 	if !ok {
 		return 0, 0
 	}
+	if d, _, native := strings.Cut(rest, "-native"); native {
+		down, err := strconv.Atoi(d)
+		if err != nil || down <= 0 || (tag != NativeMember(down, false) && (down < 4*WebDown || tag != NativeMember(down, true))) {
+			return 0, 0
+		}
+		return down, 0
+	}
 	d, u, split := strings.Cut(rest, "-u")
 	down, err := strconv.Atoi(d)
 	if err != nil || down <= 0 {
@@ -279,5 +286,8 @@ func SharedUploadRate(down, up int) BulkRate {
 }
 
 func SplitMember(tag string) bool {
+	if strings.HasSuffix(tag, "-native-web") {
+		return BandwidthRungMbps(tag) > 0
+	}
 	return InteractiveUp(tag) > 0 && !strings.HasSuffix(tag, "-shared")
 }
