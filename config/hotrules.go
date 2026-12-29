@@ -58,7 +58,7 @@ func isHotEligible(r RouteRule) bool {
 	if r.Outbound == "" || r.Action != "" || r.Protocol != "" || r.Invert {
 		return false
 	}
-	if len(r.IPCIDR) > 0 || len(r.RuleSet) > 0 {
+	if len(r.IPCIDR) > 0 || len(r.RuleSet) > 0 || r.IPVersion != 0 || len(r.DomainRegex) != 0 || r.NoDrop {
 		return false
 	}
 	return len(r.DomainSuffix) > 0 || len(r.DomainKeyword) > 0

@@ -19,7 +19,8 @@ func (p startupPaths) launchKey(instance, network string, limit int) string {
 	}
 	// URIs already include the concrete address family, credentials, pin
 	// and schedule. Never log the input or persist network identifiers.
-	keyVersion := "native-up-v1"
+	// v1 could cache a minimum rung chosen from only two serial pilots.
+	keyVersion := "native-up-v2"
 	if p.masque != nil {
 		keyVersion += "/" + core.MasqueRelease
 	}
@@ -174,7 +175,7 @@ func (paths startupPaths) prepareLaunch(parent context.Context, srv Server, netw
 			rate -= core.WebDown
 		}
 		m := core.MeasureLaunch(ctx, probe.keeper(core.NativeMember(down, split)), web, rate)
-		log.Printf("startup: HY2 down=%d split=%t delivery=%.1f goodput=%.1f Mbps idle=%d loaded=%d web=%d ms", down, split, m.Delivery, m.Goodput, m.Idle.Milliseconds(), m.Loaded.Milliseconds(), m.Web.Milliseconds())
+		log.Printf("startup: HY2 down=%d split=%t pilot=%.1f parallel=%.1f delivery=%.1f goodput=%.1f Mbps idle=%d loaded=%d web=%d ms", down, split, m.Pilot, m.Parallel, m.Delivery, m.Goodput, m.Idle.Milliseconds(), m.Loaded.Milliseconds(), m.Web.Milliseconds())
 		return m
 	}
 	plan = pickLaunch(ctx, sched, limit, paths.webTag != "", key, utils.ReadStartupProfile(), warm, trial)

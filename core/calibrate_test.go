@@ -100,32 +100,38 @@ func TestLaunchSampleOnWarmPath(t *testing.T) {
 }
 
 // Why: a large ceiling can take far longer to disprove than the entire
-// startup budget. Two small, slow deliveries can size a smaller second
-// trial before a flood masks capacity. Only a full trial can earn reuse.
+// startup budget. A shared bottleneck stays slow across all four streams.
+// Only a full trial at the lower declaration can earn reuse.
 func TestLaunchSlowTransferRetriesWithinBudget(t *testing.T) {
-	var samples atomic.Int32
+	var samples, parallel atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("bytes") == "1" {
 			fmt.Fprint(w, "a")
 			return
 		}
-		if r.URL.Query().Get("bytes") != "65536" {
+		size, delay := 64<<10, 55*time.Millisecond
+		switch r.URL.Query().Get("bytes") {
+		case "65536":
+			samples.Add(1)
+		case "32768":
+			parallel.Add(1)
+			size, delay = size/2, 2*delay
+		default:
 			t.Error("large request on an unqualified bottleneck")
 			http.Error(w, "large", 413)
 			return
 		}
-		samples.Add(1)
 		w.Write([]byte{0})
 		w.(http.Flusher).Flush()
-		time.Sleep(55 * time.Millisecond)
-		w.Write(make([]byte, (64<<10)-1))
+		time.Sleep(delay)
+		w.Write(make([]byte, size-1))
 	}))
 	defer srv.Close()
 	s := BandwidthSchedule{OffDown: 150, PeakDown: 600}
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	defer cancel()
 	m := MeasureLaunch(ctx, srv.URL, "", 200)
-	if samples.Load() != 2 || m.Delivery != 0 || m.Goodput != 0 || m.Loaded != 0 {
+	if samples.Load() != 2 || parallel.Load() != 4 || m.Delivery != 0 || m.Goodput != 0 || m.Loaded != 0 {
 		t.Fatal("wrong pilot count or small sample counted as a success", samples.Load(), m)
 	}
 	for _, complete := range []bool{false, true} {
@@ -272,5 +278,64 @@ func TestLaunchProbeSpacingFitsBudget(t *testing.T) {
 	}
 	if (LaunchSample{Idle: 2 * time.Second}).responsive(900 * time.Millisecond) {
 		t.Fatal("unhealthy idle accepted")
+	}
+}
+
+// Why: two delayed 64 KiB responses at 200 Mbps used to be enough to
+// try only 1 Mbps, which a fast link could then trivially certify. Confirm
+// with a different workload and require every parallel response to finish.
+func TestLaunchShortStallsDoNotCertifyOne(t *testing.T) {
+	for _, broken := range []bool{false, true} {
+		var payload atomic.Int64
+		var pilots, parallel, bulk atomic.Int32
+		barrier := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var n int
+			fmt.Sscan(r.URL.Query().Get("bytes"), &n)
+			if n == 1 {
+				time.Sleep(8 * time.Millisecond)
+				fmt.Fprint(w, "a")
+				return
+			}
+			payload.Add(int64(n))
+			w.Write([]byte{0})
+			w.(http.Flusher).Flush()
+			switch n {
+			case 64 << 10:
+				pilots.Add(1)
+				time.Sleep(270 * time.Millisecond)
+			case 32 << 10:
+				id := parallel.Add(1)
+				if id == 4 {
+					close(barrier)
+				}
+				select {
+				case <-barrier:
+				case <-r.Context().Done():
+					return
+				}
+				if broken && id == 1 {
+					n--
+				}
+			default:
+				bulk.Add(1)
+				time.Sleep(75 * time.Millisecond)
+			}
+			w.Write(make([]byte, n-1))
+		}))
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		trial := MeasureLaunch(ctx, srv.URL, "", 200)
+		cancel()
+		srv.Close()
+		if pilots.Load() != 2 || parallel.Load() != 4 || trial.retryLimit != 0 {
+			t.Fatalf("low pilots went unchallenged: pilots=%d parallel=%d sample=%+v", pilots.Load(), parallel.Load(), trial)
+		}
+		if broken {
+			if trial.Delivery != 0 || bulk.Load() != 0 || payload.Load() != 256<<10 {
+				t.Fatalf("partial transfer used: %+v bytes=%d", trial, payload.Load())
+			}
+		} else if trial.Delivery < 170 || trial.Loaded <= 0 || trial.Goodput <= 0 || bulk.Load() != 4 || payload.Load() != 8<<20 {
+			t.Fatalf("full trial missing: %+v bytes=%d", trial, payload.Load())
+		}
 	}
 }

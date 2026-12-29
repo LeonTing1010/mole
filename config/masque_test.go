@@ -173,3 +173,76 @@ func TestMasqueWebUsesStreamTransport(t *testing.T) {
 		}
 	}
 }
+
+// Why: accepting an application's HTTPDNS connection and then hitting the
+// physical IPv6 guard makes a failed connect look like an upload failure.
+// Only the implicit domestic direct path can be refused before TCP sniff.
+func TestMasqueDirectIPv6Fallback(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	cfg, err := BuildWithStandby(testHy2URI, testRealityURI, "2001:db8:1::1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := RouteRule{IPCIDR: []string{"2001:db8:2::/64"}, Outbound: "proxy"}
+	deny := RouteRule{Network: "tcp", Port: []int{8080}, Outbound: "block"}
+	cfg.Route.Rules = append([]RouteRule{proxy, deny}, cfg.Route.Rules...)
+	before := slices.Clone(cfg.Route.Rules)
+	if err = cfg.EnableMasque(MasqueCredentials{Server: "192.0.2.20", Password: "synthetic", Certificate: "fixture"}); err != nil {
+		t.Fatal(err)
+	}
+	idx := slices.IndexFunc(cfg.Route.Rules, func(r RouteRule) bool { return r.Action == "sniff" })
+	if idx < 1 {
+		t.Fatal("sniff missing")
+	}
+	var guard RouteRule
+	for _, r := range cfg.Route.Rules[:idx] {
+		if r.Action == "reject" && r.Type == "logical" {
+			guard = r
+			break
+		}
+	}
+	if guard.Mode != "and" || guard.Outbound != "" || len(guard.Rules) < 3 {
+		t.Fatal("missing refusal of unresolvable direct IPv6 before sniff")
+	}
+	data, _ := json.Marshal(guard)
+	var wire struct {
+		NoDrop bool `json:"no_drop"`
+		Rules  []struct {
+			DomainRegex []string `json:"domain_regex"`
+		}
+	}
+	if err := json.Unmarshal(data, &wire); err != nil || !wire.NoDrop {
+		t.Fatal("a retry burst could become silent drops")
+	}
+	if !slices.Equal(wire.Rules[1].DomainRegex, []string{".+"}) || !guard.Rules[1].Invert {
+		t.Fatal("reverse DNS names must retain policy")
+	}
+	if !reflect.DeepEqual(guard.Rules[0], RouteRule{Inbound: []string{"tun-in"}, Network: "tcp", IPVersion: 6, RuleSet: []string{"geoip-cn"}, Port: []int{80, 443, 8080}}) {
+		t.Fatal("wrong scope", guard.Rules[0])
+	}
+	for _, rule := range []RouteRule{proxy, deny} {
+		rule.Outbound = ""
+		rule.Invert = true
+		if !slices.ContainsFunc(guard.Rules, func(r RouteRule) bool { return reflect.DeepEqual(r, rule) }) {
+			t.Fatal("earlier policy must win", rule)
+		}
+	}
+	if !slices.ContainsFunc(guard.Rules, func(r RouteRule) bool { return r.Invert && slices.Contains(r.IPCIDR, "2001:db8:1::1/128") }) {
+		t.Fatal("VPS address lost")
+	}
+	rest := masqueRules(before)
+	if !reflect.DeepEqual(cfg.Route.Rules[len(cfg.Route.Rules)-len(rest):], rest) {
+		t.Fatal("existing decisions changed")
+	}
+}
+
+// Why: family and regex predicates must not be lost on a domain reload.
+func TestScopedRulesStayInline(t *testing.T) {
+	var rules []RouteRule
+	if err := json.Unmarshal([]byte(`[{"domain_regex":["example"],"domain_suffix":["example.test"],"outbound":"direct"},{"ip_version":6,"domain_suffix":["example.test"],"outbound":"proxy"}]`), &rules); err != nil {
+		t.Fatal(err)
+	}
+	if _, order, inline := SplitHotRules(rules); len(order) != 0 || len(inline) != 2 {
+		t.Fatal("lost regex or family restriction")
+	}
+}

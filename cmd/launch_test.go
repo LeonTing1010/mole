@@ -2,7 +2,9 @@ package cmd
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -401,5 +403,67 @@ func TestLaunchWebIndependentOfLegacyUpload(t *testing.T) {
 	}
 	if p.interactiveTag(s) != "" {
 		t.Fatal("insufficient download headroom")
+	}
+}
+
+// Why: an unchanged RTT cannot validate a low rate selected under the old
+// two-small-request policy. Neither engine may consume its saved result.
+func TestLaunchIgnoresSerialPilotEvidence(t *testing.T) {
+	for _, hybrid := range []bool{false, true} {
+		paths := startupPaths{hy2: nodeEndpoint{uri: "hy2"}, reality: nodeEndpoint{uri: "reality"}}
+		version := "native-up-v1"
+		if hybrid {
+			version += "/" + core.MasqueRelease
+			paths.masque = &masqueProfile{}
+		}
+		legacy, _ := json.Marshal([]any{version, "instance", "network", "hy2", "reality", 200, false})
+		prev := utils.StartupProfile{Key: fmt.Sprintf("%x", sha256.Sum256(legacy)), Measured: time.Now().Add(-time.Minute), Down: 1, Idle: 375 * time.Millisecond, Loaded: 156 * time.Millisecond, Delivery: 1.03, Goodput: .83}
+		key := paths.launchKey("instance", "network", 200)
+		plan := pickLaunch(context.Background(), core.BandwidthSchedule{OffDown: 150, PeakDown: 600}, 200, false, key, prev, func(int, bool) time.Duration { t.Fatal("old low measurement reused"); return prev.Idle }, func(d int, web bool) core.LaunchSample {
+			if d != 200 || web {
+				t.Fatal("did not try the user ceiling")
+			}
+			return core.LaunchSample{Idle: 106 * time.Millisecond, Loaded: 110 * time.Millisecond, Delivery: 198, Goodput: 145}
+		})
+		if plan.Down != 200 || plan.Source != "measured" || key == "" || plan.Proof.Key != key {
+			t.Fatal(plan)
+		}
+	}
+}
+
+// Why: two complete downloads can both miss their declared rates while
+// still demonstrating much more than the unmeasured default. Such evidence
+// may guide this launch but cannot prove a rate that was never tried.
+func TestLaunchTwoHealthyMisses(t *testing.T) {
+	s := core.BandwidthSchedule{OffDown: 150, PeakDown: 600}
+	for _, tc := range []struct {
+		name                      string
+		firstLoaded, secondLoaded int
+		speed, delivery           float64
+		want                      int
+	}{
+		{"two healthy misses", 118, 111, 59.41, 68.79, 50},
+		{"real bottleneck", 118, 111, 9.4, 10, 8},
+		{"first queued", 350, 111, 59.41, 68.79, 20},
+		{"second queued", 118, 400, 59.41, 68.79, 20},
+		{"missing loaded", 118, 0, 59.41, 68.79, 20},
+		{"missing download", 118, 111, 0, 0, 20},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			plan := pickLaunch(context.Background(), s, 200, true, "fresh", utils.StartupProfile{}, nil, func(d int, split bool) core.LaunchSample {
+				calls++
+				if split || calls > 2 || d != []int{200, 100}[calls-1] {
+					t.Fatalf("unexpected attempt %d rate=%d", calls, d)
+				}
+				if calls == 1 {
+					return core.LaunchSample{Idle: 110 * time.Millisecond, Loaded: time.Duration(tc.firstLoaded) * time.Millisecond, Delivery: 137.24, Goodput: 111.36}
+				}
+				return core.LaunchSample{Idle: 141 * time.Millisecond, Loaded: time.Duration(tc.secondLoaded) * time.Millisecond, Delivery: tc.delivery, Goodput: tc.speed}
+			})
+			if calls != 2 || plan.Down != tc.want || plan.Split || plan.Proof.Key != "" || !plan.Measured.IsZero() || plan.Source == "measured" {
+				t.Fatalf("unexpected unproved plan: %+v", plan)
+			}
+		})
 	}
 }

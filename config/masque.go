@@ -53,8 +53,35 @@ func (c *SingboxConfig) EnableMasque(p MasqueCredentials) error {
 	c.enableRelayDNS()
 	in, gates := MasqueGates(core.MasqueTargets())
 	c.Inbounds = append(c.Inbounds, in...)
+	if guard, ok := directIPv6Fallback(c.Route.Rules); ok {
+		gates = append(gates, guard)
+	}
 	c.Route.Rules = append(gates, masqueRules(c.Route.Rules)...)
 	return nil
+}
+
+// Apps using HTTPDNS can bypass AAAA suppression. For an unmapped
+// domestic address the physical IPv6 guard would refuse the direct leg
+// after TUN already accepted TCP. Reject before sniff to allow IPv4 retry.
+// Keep the reset even in a burst, when reject would otherwise start dropping.
+func directIPv6Fallback(rules []RouteRule) (RouteRule, bool) {
+	parts := []RouteRule{
+		{Inbound: []string{"tun-in"}, Network: "tcp", IPVersion: 6, Port: []int{80, 443, 8080}, RuleSet: []string{"geoip-cn"}},
+		{DomainRegex: []string{".+"}, Invert: true},
+	}
+	for _, r := range rules {
+		if r.Outbound == "direct" && slices.Equal(r.RuleSet, []string{"geoip-cn"}) && !r.Invert {
+			return RouteRule{Type: "logical", Mode: "and", Rules: parts, Action: "reject", NoDrop: true}, true
+		}
+		// Preserve earlier explicit choices, including VPS host routes,
+		// without changing the original rules or resolving any new names.
+		if r.Outbound == "" || (len(r.Inbound) != 0 && !slices.Contains(r.Inbound, "tun-in") && !r.Invert) {
+			continue
+		}
+		r.Outbound, r.Action, r.Invert = "", "", !r.Invert
+		parts = append(parts, r)
+	}
+	return RouteRule{}, false
 }
 
 func (p MasqueCredentials) Endpoint() MasqueEndpointOptions {

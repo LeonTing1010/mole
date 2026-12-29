@@ -15,6 +15,12 @@ The outer connection uses IPv4 UDP/8443, HTTP/3 and a pinned TLS identity. It ca
 
 Mole keeps fake A records for proxied domains and gets real AAAA records through the main transport's encrypted resolver. A site with no AAAA answer keeps working over IPv4. Domestic and explicitly direct names retain the existing IPv4 DNS policy. The physical-interface kill switch is unchanged. Application address selection still matters. See [Happy Eyeballs](https://www.rfc-editor.org/rfc/rfc8305.html).
 
+### Applications with their own resolver
+
+An application such as WeChat can obtain a domestic IPv6 address without using system DNS. Accepting a TCP connection in the TUN and then failing on the physical IPv6 guard can surface as an upload error. For TCP ports 80, 443 and 8080, Mole now rejects the initial connection when the destination has no reverse DNS mapping and would reach the automatic domestic direct rule. This gives the application a chance to try IPv4. The rule applies across applications and keeps sending resets during bursts. See [sing-box pre-match](https://sing-box.sagernet.org/en/docs/configuration/shared/pre-match/) and [reject](https://sing-box.sagernet.org/en/docs/configuration/route/rule_action/#reject).
+
+The rule preserves earlier choices identifiable at connection time, including explicit IP routes and the VPS. A hostname available only after sniffing cannot influence a decision made before the handshake. A client with only an IPv6 address and no fallback can still fail. This change opens no physical IPv6 path. It takes effect when a new hybrid configuration loads. Domain-only hot reloads do not replace TUN rules.
+
 ## Verification and control
 
 - `mole masque status` reports the local preference, engine verification, adaptive mode and live state separately.

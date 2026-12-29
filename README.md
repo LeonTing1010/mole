@@ -169,12 +169,17 @@ the clock schedule.
 3. A cold HY2 path gets up to two trials within a 10-second probe budget,
    with at most 8 MiB of synthetic downloads per trial plus small probes.
    The budget includes a 64 KiB delivery check at rates of 20 Mbps or
-   higher. Two slow checks can skip the large burst and size a lower trial.
-   Only a full trial with four downloads and short requests completed
-   during the transfer qualifies for reuse. Low delivery or a long wait can
-   lower the starting rate. An incomplete trial cannot create a cache
-   entry. Automatic HY2 upload uses native congestion control independently
-   of download. Manual rates remain available.
+   higher. If two checks are slow, four concurrent 32 KiB downloads
+   check for spare capacity before Mole skips the large burst. All checks
+   count against the trial budget. Only a full trial with four downloads
+   and short requests completed during the transfer qualifies for reuse.
+   If the ceiling and a lower rate both fall short with healthy response
+   times, Mole uses the lower end-to-end throughput to estimate a further
+   reduction for this launch. Estimates and incomplete trials cannot
+   create a cache entry. The first start after upgrading discards the old
+   sampling policy's cached choice. Automatic HY2 upload uses native
+   congestion control independently of download. Manual rates remain
+   available.
 4. The main and diagnostic selectors start on the intended members. Mole
    clears its saved selector choices offline while preserving FakeIP leases,
    then checks DNS, reads back the production selectors and verifies

@@ -16,6 +16,7 @@ import (
 type LaunchSample struct {
 	Idle, Loaded, Web time.Duration
 	Delivery, Goodput float64
+	Pilot, Parallel   float64 // preflight only, never saved as throughput evidence
 	WebWins           bool
 	retryLimit        int // small probes can only narrow the next trial
 }
@@ -113,6 +114,13 @@ func CalibrateLaunch(s BandwidthSchedule, limit int, interactive bool, trial fun
 		if y.responsive(y.Loaded) && y.Delivery >= .85*float64(lower) {
 			return lower, false, true
 		}
+		// Both transfers finished without building a queue. Size an
+		// unproved fallback from the smaller end-to-end rate, including
+		// request latency. Never cache this untested third declaration.
+		delivered := min(x.Goodput, y.Goodput, x.Delivery, y.Delivery)
+		if delivered > 0 && x.responsive(x.Loaded) && y.responsive(y.Loaded) {
+			return max(1, s.retryRung(lower, delivered)), false, false
+		}
 		safe = min(safe, lower)
 	}
 	return safe, false, false
@@ -124,10 +132,11 @@ func CalibrateLaunch(s BandwidthSchedule, limit int, interactive bool, trial fun
 // result needs confirmation on a warm connection before skipping the burst.
 const launchPilotBytes = 64 << 10
 
-func launchPilot(ctx context.Context, c *http.Client, url string) float64 {
+func launchPilot(ctx context.Context, c *http.Client, url string, streams, size int) float64 {
 	var first time.Time
-	trace := &httptrace.ClientTrace{GotFirstResponseByte: func() { first = time.Now() }}
-	_, err := bulkConcurrent(httptrace.WithClientTrace(ctx, trace), c, url, 1, launchPilotBytes)
+	var once sync.Once
+	trace := &httptrace.ClientTrace{GotFirstResponseByte: func() { once.Do(func() { first = time.Now() }) }}
+	_, err := bulkConcurrent(httptrace.WithClientTrace(ctx, trace), c, url, streams, size)
 	if err != nil || ctx.Err() != nil || first.IsZero() {
 		return 0
 	}
@@ -135,7 +144,7 @@ func launchPilot(ctx context.Context, c *http.Client, url string) float64 {
 	if elapsed <= 0 {
 		return 0
 	}
-	return float64(launchPilotBytes*8) / 1e6 / elapsed.Seconds()
+	return float64(streams*size*8) / 1e6 / elapsed.Seconds()
 }
 
 func launchProbeStep(idle time.Duration, size, rate int) time.Duration {
@@ -161,19 +170,29 @@ func MeasureLaunch(ctx context.Context, url, web string, rate int) LaunchSample 
 		// Below ~32 Mbps an 8 MiB load would occupy more than two
 		// seconds. At lower declarations scale the threshold down too.
 		floor := min(32.0, .75*float64(rate))
-		estimate := launchPilot(ctx, c, url)
-		size -= launchPilotBytes / 4
-		if estimate <= 0 {
-			return m
-		}
-		if estimate < floor {
-			warm := launchPilot(ctx, c, url)
+		for range 2 {
+			pilot := launchPilot(ctx, c, url, 1, launchPilotBytes)
 			size -= launchPilotBytes / 4
-			if warm <= 0 {
+			if pilot <= 0 {
 				return m
 			}
-			estimate = max(estimate, warm)
-			if estimate < floor {
+			m.Pilot = max(m.Pilot, pilot)
+			if m.Pilot >= floor {
+				break
+			}
+		}
+		if m.Pilot < floor {
+			// A stalled response can cost a whole RTT even on a fast path.
+			// Before allowing a low declaration to validate itself, try the
+			// actual four-stream shape. Charge the extra 128 KiB to this
+			// trial. A short body or timeout cannot set a rate.
+			const perStream = launchPilotBytes / 2
+			m.Parallel = launchPilot(ctx, c, url, 4, perStream)
+			size -= perStream
+			if m.Parallel <= 0 {
+				return m
+			}
+			if estimate := max(m.Pilot, m.Parallel); estimate < floor {
 				m.Idle = loadedKeeperLatency(ctx, c, url)
 				m.retryLimit = max(1, int(.9*estimate))
 				return m
