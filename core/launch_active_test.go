@@ -36,6 +36,7 @@ func TestActivateLaunch(t *testing.T) {
 		{name: "new pin", change: "pin"},
 		{name: "new link", change: "link"},
 		{name: "late cancellation", change: "cancel"},
+		{name: "stop during verification", change: "stop"},
 		{name: "stale production selector", change: "selector"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -106,6 +107,12 @@ func TestActivateLaunch(t *testing.T) {
 			probes := 0
 			s.legProbeFn = func(port, timeout int) (time.Duration, error) {
 				probes++
+				// A slow remote exit must leave the local selector lock free.
+				if !s.legDecisionMu.TryLock() {
+					t.Error("external probe blocked selector commits")
+				} else {
+					s.legDecisionMu.Unlock()
+				}
 				switch tc.change {
 				case "pin":
 					if err := utils.WriteLeg(utils.LegReality); err != nil {
@@ -115,19 +122,21 @@ func TestActivateLaunch(t *testing.T) {
 					s.invalidateLocalLink()
 				case "cancel":
 					cancel()
+				case "stop":
+					close(s.stopCh)
 				}
 				if port == LegGatePort && tc.failH || port == BrutalKeeperPort && tc.failR {
 					return 0, errors.New("no exit")
 				}
 				return 120 * time.Millisecond, nil
 			}
-			err := s.activateLaunch(ctx, plan, 0)
+			err := s.verifyLaunch(ctx, plan, 0)
 			if err == nil && tc.name == "tcp unhealthy" {
 				// An engine restart must preserve the dwell and TCP return test.
 				since := s.fallback.since
 				restart := *s.launch.Load()
 				restart.Source = "restart"
-				err = s.activateLaunch(ctx, &restart, 0)
+				err = s.verifyLaunch(ctx, &restart, 0)
 				if s.fallback.since != since || s.state.BandwidthProfile != "fallback-hy2/tuned" {
 					t.Fatal("restart promoted or extended an emergency leg")
 				}

@@ -49,6 +49,11 @@ func (s *Supervisor) activateLaunch(ctx context.Context, plan *Launch, link uint
 	p.link = link
 	generation := s.probeGeneration.Load()
 	current := func() bool {
+		select {
+		case <-s.stopCh:
+			return false
+		default:
+		}
 		return ctx.Err() == nil && link == s.linkGeneration.Load() && generation == s.probeGeneration.Load() &&
 			s.adaptiveEnabled() && utils.ReadCeilingSetting() == (utils.CeilingSetting{Down: p.Limit, Tune: true}) &&
 			(!p.Split || utils.InteractiveEnabled())
@@ -79,20 +84,11 @@ func (s *Supervisor) activateLaunch(ctx context.Context, plan *Launch, link uint
 			webOK = e == nil && d > 0 && d <= utils.DialSlowMs
 		}
 		if !webOK {
-			if !current() {
-				return errObsoleteLegDecision
-			}
-			if e := s.clash.setWeb(ctx, ProxySelectorTag); e != nil {
+			if e := s.selectSharedProbe(ctx, p.Down, current); e != nil {
 				return e
 			}
 			p.Split, p.Proof = false, utils.StartupProfile{}
 			p.Source = "shared-recovery"
-			if e := s.clash.selectProxy(ctx, Hy2ProbeSelectorTag, NativeMember(p.Down, false)); e != nil {
-				return e
-			}
-			if !s.clash.selected(ctx, Hy2ProbeSelectorTag, NativeMember(p.Down, false)) {
-				return fmt.Errorf("shared HY2 probe not confirmed")
-			}
 			delay, err = check(true)
 		}
 	}
@@ -109,6 +105,10 @@ func (s *Supervisor) activateLaunch(ctx context.Context, plan *Launch, link uint
 			p.Source = "checking"
 		}
 	}
+	// Only local selector changes and publication are serialized. Remote
+	// delivery checks may take several seconds or outlive this generation.
+	s.legDecisionMu.Lock()
+	defer s.legDecisionMu.Unlock()
 	if !current() {
 		return errObsoleteLegDecision
 	}
@@ -170,9 +170,29 @@ func (s *Supervisor) verifyLaunch(ctx context.Context, plan *Launch, link uint64
 	if err := s.waitClashReady(ctx, 4*time.Second); err != nil {
 		return err
 	}
+	return s.activateLaunch(ctx, plan, link)
+}
+
+func (s *Supervisor) selectSharedProbe(ctx context.Context, down int, current func() bool) error {
 	s.legDecisionMu.Lock()
 	defer s.legDecisionMu.Unlock()
-	return s.activateLaunch(ctx, plan, link)
+	if !current() {
+		return errObsoleteLegDecision
+	}
+	if err := s.clash.setWeb(ctx, ProxySelectorTag); err != nil {
+		return err
+	}
+	if !current() {
+		return errObsoleteLegDecision
+	}
+	shared := NativeMember(down, false)
+	if err := s.clash.selectProxy(ctx, Hy2ProbeSelectorTag, shared); err != nil {
+		return err
+	}
+	if !s.clash.selected(ctx, Hy2ProbeSelectorTag, shared) {
+		return fmt.Errorf("shared HY2 probe not confirmed")
+	}
+	return nil
 }
 
 // Only the measured budget survives an in-service failover. Copy the live
