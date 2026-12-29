@@ -131,70 +131,78 @@ as IPv4 succeeds. Direct routes for node addresses cover individual hosts
 
 ```bash
 mole leg auto        # REALITY primary, hy2 fallback (default)
-mole leg adaptive    # opt in to matched download comparisons and failover
+mole leg adaptive    # select a path and retain automatic failover
 mole leg reality     # pin to REALITY only
 mole leg hy2         # pin to hy2 only
 ```
 
-Adaptive mode requires both transports and a Hysteria2 bandwidth ladder.
-When enabled from a pinned UDP leg, Mole verifies its keeper and Internet
-egress before retaining it as the starting path. On the next healthy, idle
-scheduler tick, Mole compares REALITY with the selected
-HY2 rung on isolated keeper routes. It keeps failure recovery enabled.
-Healthy links are rechecked hourly. A physical link or rung change can
-trigger an earlier comparison after eight minutes. The first pair uses
-4 MiB of payload. Only a qualifying challenger earns a second pair in reverse
-order, for 8 MiB total. These downloads count toward your data allowance.
+Adaptive mode needs both transports and an HY2 bandwidth ladder. Combine it
+with `mole ceiling tune` for startup selection. The two modes have different
+traffic budgets.
 
-Each pair needs over 20% higher throughput, a shorter sum of download time
-and one loaded request, and a loaded request within one second. The candidate
-must also pass a fresh Internet egress check. Missing observations, a local
-link problem or a change in the current route invalidate the comparison.
-A speed-selected HY2 leg stays eligible for immediate failure recovery.
-Normal health failover retains its own recovery checks. The optional TCP rate
-governor can still remeasure capacity on a healthy speed-selected HY2 path.
-Use `mole leg auto` to stop comparisons. A manual pin also cancels adaptive
-mode. Older running daemons keep their existing pin until the next `mole up`.
+### Select the path before first use
 
-### HY2 rate selection
+Run `mole leg adaptive` and `mole ceiling tune` before a normal start.
+The current HY2 ceiling becomes the upper limit. Use `mole ceiling` to
+inspect the limit and live selection. A numeric ceiling preserves the
+original fixed upload and download settings. `mole ceiling auto` restores
+the clock schedule.
 
-Combine `mole leg adaptive` with `mole ceiling tune` to tune the HY2 rate
-while keeping automatic failover. The private probe route loads at
-`mole up`. The saved seed is the upper limit. While HY2 is the healthy
-speed-selected path, Mole compares one adjacent rung at most every 30
-minutes, starting with the lower neighbour. It can climb back to the seed.
-A physical link change or restart discards the in-memory result. Numeric
-pins and clock control disable these comparisons.
+1. Before DNS takeover, a temporary engine checks authenticated HTTPS
+   delivery over the selected node addresses. It uses fixed loopback
+   forwarders and no tunnel interface. TCP pacing can proceed in parallel
+   with a healthy UDP path. A TCP primary waits for the pacing attempt.
+2. For a pinned HY2 identity, Mole can reuse a measurement less than an
+   hour old on the same network, channel, node identity, address family,
+   ceiling and web policy. A warm one-byte request must still agree with
+   the saved latency. A hit does not renew the hour. The local file
+   `~/.mole/startup-path.json` holds a path digest and measurements.
+3. A cold HY2 path gets up to two trials within a 10-second probe budget,
+   with at most 8 MiB of synthetic downloads per trial plus small probes.
+   The budget includes a 64 KiB delivery check at rates of 20 Mbps or
+   higher. Two slow checks can skip the large burst and size a lower trial.
+   Only a full trial with four downloads and short requests completed
+   during the transfer qualifies for reuse. Low delivery or a long wait can
+   lower the starting rate. An incomplete trial cannot create a cache
+   entry. Automatic HY2 upload uses native congestion control independently
+   of download. Manual rates remain available.
+4. The main and diagnostic selectors start on the intended members. Mole
+   clears its saved selector choices offline while preserving FakeIP leases,
+   then checks DNS, reads back the production selectors and verifies
+   delivery. `mole up`, `mole leg` and `mole status` show the launch member
+   and its source. The timer starts in the detached daemon and restarts
+   when it rebuilds the engine. It excludes parent preparation and
+   application traffic. TUN can accept traffic before the final checks
+   finish, so the generated defaults matter even before the ready message.
 
-Each comparison downloads 4 MiB, or 8 MiB if the first pair qualifies.
-Both orders must shorten download time plus one loaded keeper request.
-A candidate must meet one of these conditions in each pair.
+Health checks, failure recovery, health-based backoff and TCP pacing
+refreshes stay active. This mode skips periodic bulk comparisons, including
+the TCP governor. Explicit gain sweeps such as `--tune-on-start` have
+their own budget. A link change can trigger new qualification at engine
+restart. A selector switch affects new connections. An engine restart
+can interrupt existing connections. An installed update takes effect
+when the daemon next starts normally.
 
-- At least 10% more throughput with latency growth limited to the larger
-  of 25 ms and 25% of baseline latency.
-- At least 90% of baseline throughput with a latency reduction of at least
-  25% and at least 50 ms.
+See [startup measurements and design alternatives](docs/performance/2026-12-29-startup.md)
+for the selection criteria, experiments and limitations.
 
-The candidate also needs a loaded response within one second and a fresh
-Internet check within one second. Missing samples or a change of route,
-link or user setting stop the decision. Emergency fallback and health
-backoff take priority. `mole ceiling` reports the requested limit and whether
-the running supervisor has applied the mode.
+### Other rate policies
 
-Adaptive comparisons and automatic TCP tests start only after two consecutive
-seconds below 64 KiB/s of combined sing-box traffic. Missing traffic readings
-defer the test. After a local link outage, Mole waits three minutes before
-testing again. One scheduler tick can start only one comparison. While HY2
-is selected for speed, the standby TCP governor can run at most one cycle
-per hour. Health checks, automatic failover and pacing refreshes continue
-independently. Traffic that begins after a test starts can still overlap it.
+When `mole leg adaptive` runs with a numeric ceiling or the clock, healthy paths
+can still be compared while idle. Each transport comparison uses 4 MiB
+and a qualifying challenger earns a second, reversed pair, up to 8 MiB.
+It must improve throughput by over 20%, reduce combined transfer and
+loaded response time, and pass a fresh egress check. Healthy paths are
+rechecked hourly. A link or rung change can trigger an earlier check
+after eight minutes. Use `mole leg auto` or a manual leg pin to leave
+adaptive mode.
 
 For download-priority Hysteria2 without protocol comparisons, run
 `mole ceiling tune` once. On a dual-transport node, use `mole leg hy2` for
-this startup-only comparison. At each
-`mole up`, Mole starts from the saved rung or the last confirmed result for
-that node. It then compares up to two nearby rungs using the node's keeper,
-without switching foreground traffic during the test. A candidate needs two
+this startup-only comparison. At each `mole up`, Mole starts from the saved
+rung or the last confirmed result for that node. It compares up to two
+nearby rungs using the node’s keeper while foreground traffic stays on
+its original path. A candidate needs two
 complete download samples that each beat the starting rung by more than 20%.
 The startup comparison transfers at most 24 MiB. A failed or inconclusive
 comparison keeps the starting rung.
@@ -204,17 +212,15 @@ and the choice of transport are outside the comparison. A numeric
 `mole ceiling` command returns to a fixed rung. `mole ceiling auto` returns to
 the time-of-day schedule.
 
-Automatic mode uses one transport for new connections: REALITY while it is
+With `mole leg auto`, new connections use REALITY while it is
 healthy, Hysteria2 after confirmed primary failure, and REALITY again after
 confirmed recovery. Manual protocol pins override automatic selection. Local
-link failures do not count as transport failures; existing ENOBUFS self-healing,
+link failures do not count as transport failures. Existing ENOBUFS recovery,
 scheduled ceilings and TCP pacing remain active.
 
 A single application connection uses a single transport.
-The optional REALITY rate governor is independent and remains opt-in. The old
-`both` mode has been removed; a saved `both` pin is treated as `auto` when this
-version starts. Existing connections retain their transport when the selector
-changes.
+The optional REALITY rate governor is suspended during combined adaptive
+startup selection. Mole treats an old `both` pin as `auto` at startup.
 
 ### Optional web isolation
 
@@ -223,14 +229,14 @@ before a normal start. Run `mole interactive` to distinguish the saved
 preference from live selectors. `mole interactive off` requests a return to
 the shared connection on the next scheduler tick.
 
-On healthy, elected HY2 at 80/10 Mbps or above, Mole checks both sessions
-against the same small URL. Web isolation requires two wins by at least
-40 ms and 20% each. A failed check or a slowdown beyond the larger of
-40 ms and 20% returns web traffic to the main path. Only while split,
-Mole reserves 20/3 Mbps for web traffic. At 200/26 the bulk session
-gets 180/23. These are congestion control settings, not measured speeds
-or a hard cap across old and new flows. Only already proxied TCP ports
-80 and 443 on the following domain suffixes qualify.
+A dedicated session requires a sufficiently large HY2 ceiling and repeatable
+evidence that short requests benefit under load. The web path must win
+paired probes before and after reserving 20 Mbps of the aggregate download
+setting. At 200 Mbps the two declarations are 180 and 20 Mbps. Each uses
+native upload control. The split cannot guarantee priority at a shared
+physical bottleneck. On a healthy shared route, the scheduler never runs a
+periodic web race. Only already proxied TCP traffic on ports 80 and 443
+for these suffixes is eligible.
 
 - Chat and API traffic on chatgpt.com, openai.com, oaistatic.com,
   claude.ai and anthropic.com
@@ -240,15 +246,8 @@ Large transfers on the same sites share the web session. Existing
 connections continue on their original path. A failed web check, a
 manual pin or an emergency handoff returns new requests to the main path.
 
-At most once per minute the scheduler measures a small request through
-the bulk session between two aggregate traffic readings. It requires
-at least 256 KiB/s upstream and at most a quarter as much downstream in
-both readings. Two consecutive delays at least twice a recent quiet
-baseline and at least 150 ms higher halve the aggregate upload setting
-without changing the download rung, even if both paths still share one
-connection. After five minutes, three healthy
-upload samples can restore it. A healthy idle reading after 15 minutes
-also releases the limit. No synthetic upload runs in the daemon.
+A failed dedicated web health check retires the split for the session.
+The startup selector sends no synthetic upload benchmark.
 
 ### TCP Brutal congestion control
 
@@ -274,6 +273,9 @@ saving it. A failed sweep attempts to restore the original gain. The rate
 governor waits for an active sweep to finish before probing again.
 
 ### Automatic REALITY rate tuning
+
+The governor below applies outside the combined adaptive and startup
+selection mode. A matching saved TCP rate can still seed pacing at startup.
 
 TCP Brutal paces at exactly the rate it is told and never probes for more. That
 is why it beats BBR on long, lossy paths: no slow-start climb, and path loss is
